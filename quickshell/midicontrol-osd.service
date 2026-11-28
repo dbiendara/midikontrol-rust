@@ -1,0 +1,15 @@
+[Unit]
+Description=MidiControl Quickshell Lautstärke-OSD (alle Sinks)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/midikontrol-osd" && [ -f "${XDG_RUNTIME_DIR:-/tmp}/midikontrol-osd/trigger.json" ] || : > "${XDG_RUNTIME_DIR:-/tmp}/midikontrol-osd/trigger.json"'
+ExecStart=/usr/bin/quickshell -c midikontrol-osd
+Restart=on-failure
+RestartSec=3
+Environment=XDG_RUNTIME_DIR=%t
+
+[Install]
+WantedBy=graphical-session.target

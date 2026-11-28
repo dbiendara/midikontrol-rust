@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod dbus;
 mod midi;
+mod osd;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -20,6 +21,7 @@ use midi::{CC_STATUS_BYTE, midi_to_volume, set_led};
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("Starte MidiKontrol-Rust v0.2.0...");
+    osd::ensure_trigger_file();
 
     let config = Config::load()?;
     let config_arc = Arc::new(config);
@@ -177,7 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         lv.insert(id, vol);
                     }
                     audio::set_sink_volume(target, vol);
-                    loop_dbus.show_kde_osd_sink_volume(vol);
+                    osd::trigger_sink(target, vol);
                 }
                 Mapping::Source { target } => {
                     {
@@ -188,7 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         lv.insert(id, vol);
                     }
                     audio::set_source_volume(target, vol);
-                    loop_dbus.show_kde_osd_source_volume(vol);
+                    osd::trigger_source(target, vol);
                 }
                 Mapping::App { target, .. } => {
                     {
@@ -200,11 +202,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     audio::set_app_volume(target, vol);
                     loop_dbus.set_mpris_volume(target, vol);
-                    loop_dbus.show_kde_osd_media_volume(vol, target);
+                    osd::trigger_app(target, vol);
                 }
                 Mapping::MuteSink { target } => {
                     if value > 0 {
                         audio::toggle_device_mute(false, target);
+                        osd::trigger_sink(target, -1);
                         thread::sleep(Duration::from_millis(100));
                         if let Ok(mut conn) = loop_conn.lock() {
                             midi::sync_all_leds(&mut conn, &loop_config);
@@ -234,7 +237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         if let Some(action) = mapping.media_action() {
                             if action == MediaAction::DefaultSink {
                                 audio::switch_next_default_sink();
-                                loop_dbus.show_kde_osd_sink_volume(0);
+                                osd::trigger_default_sink();
                             } else {
                                 loop_dbus.send_mpris_action(action);
                             }

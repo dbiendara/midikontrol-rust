@@ -88,38 +88,4 @@ impl DbusClient {
             }
         }
     }
-
-    /// Show KDE OSD notification for Master Output volume
-    pub fn show_kde_osd_sink_volume(&self, percent: i32) {
-        let _ = self.session.call_method(
-            Some("org.kde.plasmashell"),
-            "/org/kde/osdService",
-            Some("org.kde.osdService"),
-            "volumeChanged",
-            &(percent),
-        );
-    }
-
-    /// Show KDE OSD notification for Microphone / Input volume
-    pub fn show_kde_osd_source_volume(&self, percent: i32) {
-        let _ = self.session.call_method(
-            Some("org.kde.plasmashell"),
-            "/org/kde/osdService",
-            Some("org.kde.osdService"),
-            "microphoneVolumeChanged",
-            &(percent),
-        );
-    }
-
-    /// Show KDE OSD notification for specific App/Media volume
-    pub fn show_kde_osd_media_volume(&self, percent: i32, app_name: &str) {
-        let label = format!("🎵 {}", app_name.split('|').next().unwrap_or(app_name));
-        let _ = self.session.call_method(
-            Some("org.kde.plasmashell"),
-            "/org/kde/osdService",
-            Some("org.kde.osdService"),
-            "mediaPlayerVolumeChanged",
-            &(percent, label.as_str(), "audio-volume-high"),
-        );
-    }
 }

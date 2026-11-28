@@ -1,28 +1,34 @@
 # MidiKontrol-Rust
 
-MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nanoKONTROL2** with a Linux desktop environment (specifically optimized for KDE Plasma and PulseAudio/PipeWire). It maps MIDI physical controls to system volume, application-specific volume, and media controls while providing real-time LED feedback on the controller.
+MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nanoKONTROL2** with a Linux desktop environment (Wayland + PipeWire/PulseAudio, tested on KDE Plasma). It maps physical MIDI controls to system volume, application-specific volume, and media controls while providing real-time LED feedback on the controller and a custom **Quickshell** multi-sink OSD.
 
 ## Features
 
-- **Volume Control:** Map faders and knobs to PulseAudio/PipeWire sinks, sources, or individual application streams.
-- **Media Controls:** Dedicated buttons for Play/Pause, Stop, Previous, and Next track using MPRIS (DBus).
+- **Volume Control:** Map faders and knobs to PipeWire/PulseAudio sinks, sources, or individual application streams.
+- **Media Controls:** Dedicated buttons for Play/Pause, Stop, Previous, and Next track using MPRIS (D-Bus), plus cycling the default output sink.
 - **LED Feedback:**
-  - **Mute Sync:** LEDs reflect the current mute status of sinks/sources.
+  - **Mute Sync:** LEDs reflect the current mute status of sinks/sources/apps.
   - **Static LEDs:** Keeps specific buttons illuminated for visibility.
   - **Activity Blinking:** LEDs can blink when a specific application is actively emitting audio (e.g., Spotify).
   - **Startup Animation:** A "Knight Rider" style flash sequence on startup and wake from sleep.
+- **Quickshell Multi-Sink OSD:**
+  - Displays all available PipeWire output sinks side by side as vertical faders in the lower third of **every connected monitor**.
+  - **Dynamic Knob Ordering:** Automatically reads `~/.config/midicontrol/config.json` and sorts sinks to match the order of the upper knobs (by MIDI CC ID).
+  - **Live Indicators:** Shows the active default sink (`★ STD`), muted state (`🔇 STUMM`), and real-time audio output activity via PipeWire `PwNodePeakMonitor` VU meters (only active while the OSD is visible).
+  - **App & Microphone Strip:** Shows a compact bar below the sinks whenever a mapped app or microphone volume is adjusted.
+  - **Auto-Hide:** Smoothly fades out after 2 seconds and is completely click-through.
 - **System Integration:**
-  - **KDE OSD:** Displays native KDE volume/media notifications.
-  - **Sleep/Wake Support:** Automatically resyncs LED states when the system wakes from sleep using `zbus` (login1).
+  - **Sleep/Wake Support:** Automatically resyncs LED states when the system wakes from sleep using `zbus` (`login1`).
   - **Real-time Monitoring:** Listens for external volume changes (via `pactl subscribe`) and updates LEDs accordingly.
 
 ## Prerequisites
 
 - **Hardware:** KORG nanoKONTROL2
 - **Software:**
-  - `pactl` (PulseAudio/PipeWire)
+  - `pactl` (PipeWire / PulseAudio)
+  - `quickshell` (for the Wayland multi-sink OSD)
   - Rust toolchain (for building)
-  - *Hinweis: `qdbus6` und `dbus-send` werden ab v0.2.0 nicht mehr benötigt (native D-Bus Kommunikation via `zbus`).*
+  - *Note: `qdbus6` and `dbus-send` are no longer required by the Rust daemon since v0.2.0 (native D-Bus communication via `zbus`).*
 
 ## Configuration
 
@@ -50,7 +56,7 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
 | :--- | :--- | :--- |
 | `Sink` | Sink Name | Sets volume for a specific output device. |
 | `Source` | Source Name | Sets volume for a specific input device. |
-| `App` | App Name | Sets volume for a specific application (supports regex-like matching). |
+| `App` | App Name | Sets volume for a specific application (supports `\|`-separated matching). |
 | `MuteSink` | Sink Name | Toggles mute for an output. |
 | `MuteSource`| Source Name | Toggles mute for an input. |
 | `MuteApp` | App Name | Toggles mute for an application. |
@@ -64,15 +70,35 @@ A graphical configuration tool (`config_gui.py`) is included to visually inspect
 # Requirements: python3-tk, mido
 python3 config_gui.py
 ```
+
 It displays the physical layout of the KORG nanoKONTROL2, provides a MIDI learn mode, detects active audio devices and running applications, and can save and restart `midicontrol.service` directly.
+
+## Quickshell OSD
+
+The OSD lives in `quickshell/shell.qml` and is installed as the named Quickshell configuration `midikontrol-osd` (`~/.config/quickshell/midikontrol-osd/shell.qml`).
+
+- **Zero-spawn Triggering:** `midikontrol-rust` writes a lightweight JSON payload to `$XDG_RUNTIME_DIR/midikontrol-osd/trigger.json`, which Quickshell watches via `FileView`.
+- **Manual Testing via IPC:**
+  ```bash
+  quickshell ipc -c midikontrol-osd call osd test
+  ```
+- **Disabling KDE Plasma's built-in Volume OSD (optional):**
+  ```bash
+  kwriteconfig6 --file plasmaparc --group General --key VolumeOsd false
+  kwriteconfig6 --file plasmaparc --group General --key MicrophoneSensitivityOsd false
+  kwriteconfig6 --file plasmaparc --group General --key MuteOsd false
+  kwriteconfig6 --file plasmaparc --group General --key DefaultOutputDeviceOsd false
+  qdbus6 org.kde.kded6 /kded unloadModule audioshortcutsservice && qdbus6 org.kde.kded6 /kded loadModule audioshortcutsservice
+  ```
 
 ## Installation
 
-The project includes an `install.sh` script which:
-1. Builds the project in release mode.
-2. Stops the existing user service.
-3. Copies the binary to `~/.local/bin/midicontrol-rust`.
-4. Restarts the service.
+The included `install.sh` script handles everything automatically:
+1. Builds `midikontrol-rust` in release mode.
+2. Installs the binary to `~/.local/bin/midikontrol-rust` (and symlinks `midicontrol-rust`).
+3. Links `quickshell/shell.qml` to `~/.config/quickshell/midikontrol-osd/shell.qml`.
+4. Installs, enables, and restarts `midicontrol-osd.service` (`graphical-session.target`).
+5. Restarts `midicontrol.service` if present.
 
 ```bash
 ./install.sh
@@ -80,15 +106,18 @@ The project includes an `install.sh` script which:
 
 ## Systemd Integration
 
-To run as a daemon, create a user unit file at `~/.config/systemd/user/midicontrol.service`:
+`midicontrol-osd.service` is installed automatically by `./install.sh` from `quickshell/midicontrol-osd.service`.
+
+For the MIDI daemon itself, create `~/.config/systemd/user/midicontrol.service`:
 
 ```ini
 [Unit]
-Description=MIDI Control Daemon
-After=pipewire.service
+Description=MidiControl Rust Backend für Korg nanoKONTROL2
+After=sound.target network.target
 
 [Service]
 ExecStart=%h/.local/bin/midicontrol-rust
+WorkingDirectory=%h/.config/midicontrol
 Restart=always
 RestartSec=5
 
