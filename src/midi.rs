@@ -18,14 +18,21 @@ pub const CC_STATUS_BYTE: u8 = 0xB0;
 pub const LED_ON: u8 = 0x7F;
 pub const LED_OFF: u8 = 0x00;
 
-/// Map MIDI value (0..127) to volume percent (0..100) with dead-zones at endpoints
+const DEADZONE_LOW: u8 = 3;
+const DEADZONE_HIGH: u8 = 124;
+const ACTIVE_MIN: f32 = 4.0;
+const ACTIVE_SPAN: f32 = 123.0 - ACTIVE_MIN;
+
+/// Map MIDI CC value (`0..=127`) to volume percent (`0..=100`) with dead-zones at both endpoints.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
 pub fn midi_to_volume(value: u8) -> i32 {
-    if value <= 3 {
+    if value <= DEADZONE_LOW {
         0
-    } else if value >= 124 {
+    } else if value >= DEADZONE_HIGH {
         100
     } else {
-        (((value - 4) as f32 * 100.0) / (123.0 - 4.0)).round() as i32
+        ((f32::from(value) - ACTIVE_MIN) * 100.0 / ACTIVE_SPAN).round() as i32
     }
 }
 
@@ -38,8 +45,8 @@ pub fn set_led(conn: &mut MidiOutputConnection, led_id: u8, on: bool) {
 }
 
 pub fn flash_all_leds(conn: &mut MidiOutputConnection) {
-    for id in NANO_LEDS {
-        set_led(conn, *id, false);
+    for &id in NANO_LEDS {
+        set_led(conn, id, false);
     }
     let mut ids = NANO_LEDS.to_vec();
     ids.shuffle(&mut thread_rng());
@@ -48,52 +55,70 @@ pub fn flash_all_leds(conn: &mut MidiOutputConnection) {
         thread::sleep(Duration::from_millis(20));
     }
     thread::sleep(Duration::from_millis(500));
-    for id in NANO_LEDS {
-        set_led(conn, *id, false);
+    for &id in NANO_LEDS {
+        set_led(conn, id, false);
     }
 }
 
-pub fn sync_all_leds(conn: &mut MidiOutputConnection, config: &Config) {
-    // 1. Static LEDs (always on)
-    for led_id in &config.static_leds {
-        set_led(conn, *led_id, true);
+/// Query all required LED states from PulseAudio/PipeWire without holding the MIDI output lock.
+#[must_use]
+pub fn collect_led_states(config: &Config) -> Vec<(u8, bool)> {
+    let mut states = Vec::with_capacity(config.static_leds.len() + config.mappings.len());
+
+    for &led_id in &config.static_leds {
+        states.push((led_id, true));
     }
 
-    // 2. Mute states for sinks, sources, and apps
-    for (id, mapping) in &config.mappings {
+    // Fetch sink-inputs at most once per sync cycle
+    let sink_inputs = config
+        .has_mute_app_mappings()
+        .then(audio::get_sink_inputs);
+
+    for (&id, mapping) in &config.mappings {
         match mapping {
             Mapping::MuteSource { target } => {
-                let muted = audio::is_device_muted(true, target);
-                set_led(conn, *id, muted);
+                states.push((id, audio::is_device_muted(true, target)));
             }
             Mapping::MuteSink { target } => {
-                let muted = audio::is_device_muted(false, target);
-                set_led(conn, *id, muted);
+                states.push((id, audio::is_device_muted(false, target)));
             }
             Mapping::MuteApp { target } => {
-                let muted = audio::is_app_muted(target);
-                set_led(conn, *id, muted);
+                let muted = sink_inputs
+                    .as_deref()
+                    .is_some_and(|inputs| audio::is_app_muted_in(inputs, target));
+                states.push((id, muted));
             }
             _ => {}
         }
     }
+
+    states
 }
 
+pub fn apply_led_states(conn: &mut MidiOutputConnection, states: &[(u8, bool)]) {
+    for &(led_id, on) in states {
+        set_led(conn, led_id, on);
+    }
+}
+
+#[must_use]
 pub fn find_nano_ports(
     midi_in: &mut MidiInput,
     midi_out: &MidiOutput,
 ) -> Option<(MidiInputPort, MidiOutputPort)> {
     midi_in.ignore(Ignore::None);
 
-    let in_port = midi_in
-        .ports()
-        .into_iter()
-        .find(|p| midi_in.port_name(p).ok().map_or(false, |n| n.contains("nanoKONTROL2")))?;
+    let in_port = midi_in.ports().into_iter().find(|p| {
+        midi_in
+            .port_name(p)
+            .is_ok_and(|n| n.contains("nanoKONTROL2"))
+    })?;
 
-    let out_port = midi_out
-        .ports()
-        .into_iter()
-        .find(|p| midi_out.port_name(p).ok().map_or(false, |n| n.contains("nanoKONTROL2")))?;
+    let out_port = midi_out.ports().into_iter().find(|p| {
+        midi_out
+            .port_name(p)
+            .is_ok_and(|n| n.contains("nanoKONTROL2"))
+    })?;
 
     Some((in_port, out_port))
 }
@@ -104,17 +129,28 @@ mod tests {
 
     #[test]
     fn test_midi_to_volume_dead_zones() {
-        assert_eq!(midi_to_volume(0), 0);
-        assert_eq!(midi_to_volume(1), 0);
-        assert_eq!(midi_to_volume(2), 0);
-        assert_eq!(midi_to_volume(3), 0);
-        assert_eq!(midi_to_volume(4), 0);
-        assert_eq!(midi_to_volume(123), 100);
-        assert_eq!(midi_to_volume(124), 100);
-        assert_eq!(midi_to_volume(127), 100);
+        for v in 0..=4 {
+            assert_eq!(midi_to_volume(v), 0, "expected 0 for MIDI {v}");
+        }
+        for v in 123..=127 {
+            assert_eq!(midi_to_volume(v), 100, "expected 100 for MIDI {v}");
+        }
 
         let mid = midi_to_volume(64);
-        assert!((49..=52).contains(&mid), "mid was {}", mid);
+        assert!((49..=52).contains(&mid), "mid was {mid}");
+    }
+
+    #[test]
+    fn test_midi_to_volume_monotonic() {
+        let mut prev = 0;
+        for v in 0..=127 {
+            let cur = midi_to_volume(v);
+            assert!(
+                (0..=100).contains(&cur),
+                "volume {cur} out of range for MIDI {v}"
+            );
+            assert!(cur >= prev, "volume decreased at MIDI {v}: {prev} -> {cur}");
+            prev = cur;
+        }
     }
 }
-

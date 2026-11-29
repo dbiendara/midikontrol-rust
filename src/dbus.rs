@@ -1,8 +1,7 @@
-use std::error::Error;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
-use crate::config::MediaAction;
+use crate::config::{MediaAction, matches_target};
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -20,20 +19,24 @@ pub struct DbusClient {
 }
 
 impl DbusClient {
-    pub fn new() -> Result<Self, Box<dyn Error>> {
+    pub fn new() -> zbus::Result<Self> {
         let session = Connection::session()?;
         Ok(Self { session })
     }
 
-    /// List all currently active MPRIS media players on the session bus
+    /// List all currently active MPRIS media players on the session bus.
+    #[must_use]
     pub fn list_mpris_players(&self) -> Vec<String> {
-        let reply: Result<Vec<String>, _> = self.session.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "ListNames",
-            &(),
-        ).and_then(|msg| msg.body().deserialize());
+        let reply: Result<Vec<String>, _> = self
+            .session
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ListNames",
+                &(),
+            )
+            .and_then(|msg| msg.body().deserialize());
 
         match reply {
             Ok(names) => names
@@ -44,14 +47,14 @@ impl DbusClient {
         }
     }
 
-    /// Send media control commands (PlayPause, Stop, Next, Prev) to all running MPRIS players
+    /// Send media control commands (`PlayPause`, `Stop`, `Next`, `Previous`) to all running MPRIS players.
     pub fn send_mpris_action(&self, action: MediaAction) {
         let method = match action {
             MediaAction::PlayPause => "PlayPause",
             MediaAction::Stop => "Stop",
             MediaAction::Previous => "Previous",
             MediaAction::Next => "Next",
-            _ => return,
+            MediaAction::DefaultSink | MediaAction::Unknown => return,
         };
 
         for player in self.list_mpris_players() {
@@ -65,25 +68,23 @@ impl DbusClient {
         }
     }
 
-    /// Set volume for specific MPRIS player(s) matching target_query (supports '|' delimiter)
+    /// Set volume for specific MPRIS player(s) matching `target_query` (supports `|` delimiter).
     pub fn set_mpris_volume(&self, target_query: &str, percent: i32) {
-        let mpris_vol = percent as f64 / 100.0;
-        let targets: Vec<String> = target_query
-            .split('|')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mpris_vol = f64::from(percent) / 100.0;
 
         for player in self.list_mpris_players() {
             let player_lower = player.to_lowercase();
-            let is_match = targets.iter().any(|target| player_lower.contains(target));
-            if is_match {
+            if matches_target(&player_lower, target_query) {
                 let _ = self.session.call_method(
                     Some(player.as_str()),
                     "/org/mpris/MediaPlayer2",
                     Some("org.freedesktop.DBus.Properties"),
                     "Set",
-                    &("org.mpris.MediaPlayer2.Player", "Volume", Value::from(mpris_vol)),
+                    &(
+                        "org.mpris.MediaPlayer2.Player",
+                        "Volume",
+                        Value::from(mpris_vol),
+                    ),
                 );
             }
         }

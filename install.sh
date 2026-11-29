@@ -8,6 +8,8 @@ SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 
 mkdir -p "${BIN_DIR}" "${QS_CONFIG_DIR}" "${SYSTEMD_USER_DIR}"
 
+cd "${SCRIPT_DIR}"
+
 echo "🔨 Baue midikontrol-rust in Release-Konfiguration..."
 cargo build --release
 

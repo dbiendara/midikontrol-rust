@@ -8,123 +8,146 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use midir::{MidiInput, MidiOutput};
+use midir::{MidiInput, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
 use zbus::blocking::Connection;
 
 use config::{Config, Mapping, MediaAction};
 use dbus::{DbusClient, LoginManagerProxyBlocking};
-use midi::{CC_STATUS_BYTE, midi_to_volume, set_led};
+use midi::{CC_STATUS_BYTE, midi_to_volume};
 
-fn main() -> Result<(), Box<dyn Error>> {
-    println!("Starte MidiKontrol-Rust v0.2.0...");
-    osd::ensure_trigger_file();
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const LED_SYNC_DEBOUNCE: Duration = Duration::from_millis(100);
+const BLINK_INTERVAL: Duration = Duration::from_millis(500);
+const WAKEUP_SYNC_DELAY: Duration = Duration::from_secs(2);
 
-    let config = Config::load()?;
-    let config_arc = Arc::new(config);
+type SharedMidiOut = Arc<Mutex<MidiOutputConnection>>;
 
-    let dbus_client = match DbusClient::new() {
-        Ok(client) => Arc::new(client),
-        Err(e) => {
-            eprintln!("Warnung: Konnte Session D-Bus nicht verbinden: {e}");
-            return Err(e);
-        }
-    };
-
-    // Auto-reconnect loop to find nanoKONTROL2
-    let (midi_in, midi_out, in_port, out_port) = loop {
-        let mut min = match MidiInput::new("Midicontrol-In") {
+fn connect_nanokontrol() -> (MidiInput, MidiOutput, MidiInputPort, MidiOutputPort) {
+    loop {
+        let mut midi_in = match MidiInput::new("Midicontrol-In") {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("Fehler beim Initialisieren von MidiInput: {e}. Warte...");
-                thread::sleep(Duration::from_secs(2));
+                thread::sleep(RECONNECT_DELAY);
                 continue;
             }
         };
 
-        let mout = match MidiOutput::new("Midicontrol-Out") {
+        let midi_out = match MidiOutput::new("Midicontrol-Out") {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("Fehler beim Initialisieren von MidiOutput: {e}. Warte...");
-                thread::sleep(Duration::from_secs(2));
+                thread::sleep(RECONNECT_DELAY);
                 continue;
             }
         };
 
-        if let Some((inp, outp)) = midi::find_nano_ports(&mut min, &mout) {
+        if let Some((in_port, out_port)) = midi::find_nano_ports(&mut midi_in, &midi_out) {
             println!("nanoKONTROL2 erfolgreich gefunden.");
-            break (min, mout, inp, outp);
+            return (midi_in, midi_out, in_port, out_port);
         }
 
         println!("Warte auf nanoKONTROL2 Controller...");
-        thread::sleep(Duration::from_secs(2));
-    };
-
-    let conn_out = midi_out.connect(&out_port, "midicontrol-leds")?;
-    let shared_conn = Arc::new(Mutex::new(conn_out));
-
-    // Initial LED animation and sync
-    {
-        let mut conn = shared_conn.lock().unwrap();
-        midi::flash_all_leds(&mut conn);
-        midi::sync_all_leds(&mut conn, &config_arc);
+        thread::sleep(RECONNECT_DELAY);
     }
+}
 
-    // 1. Standby / Wakeup Monitor via Login1
-    let standby_conn = Arc::clone(&shared_conn);
-    let standby_config = Arc::clone(&config_arc);
+/// Coalesces bursts of LED sync requests (e.g. from `pactl subscribe` or mute buttons)
+/// and queries `pactl` outside the MIDI output mutex.
+fn spawn_led_sync_worker(conn: SharedMidiOut, config: Arc<Config>) -> Sender<()> {
+    let (tx, rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     thread::spawn(move || {
-        if let Ok(system_bus) = Connection::system() {
-            if let Ok(proxy) = LoginManagerProxyBlocking::new(&system_bus) {
-                if let Ok(signals) = proxy.receive_prepare_for_sleep() {
-                    for signal in signals {
-                        if let Ok(args) = signal.args() {
-                            if !args.sleep {
-                                // System woke up from sleep
-                                thread::sleep(Duration::from_secs(2));
-                                if let Ok(mut conn) = standby_conn.lock() {
-                                    midi::flash_all_leds(&mut conn);
-                                    midi::sync_all_leds(&mut conn, &standby_config);
-                                }
-                            }
-                        }
-                    }
+        while rx.recv().is_ok() {
+            thread::sleep(LED_SYNC_DEBOUNCE);
+            while rx.try_recv().is_ok() {}
+
+            let states = midi::collect_led_states(&config);
+            if let Ok(mut guard) = conn.lock() {
+                midi::apply_led_states(&mut guard, &states);
+            }
+        }
+    });
+    tx
+}
+
+fn spawn_sleep_monitor(conn: SharedMidiOut, config: Arc<Config>) {
+    thread::spawn(move || {
+        let Ok(system_bus) = Connection::system() else {
+            return;
+        };
+        let Ok(proxy) = LoginManagerProxyBlocking::new(&system_bus) else {
+            return;
+        };
+        let Ok(signals) = proxy.receive_prepare_for_sleep() else {
+            return;
+        };
+
+        for signal in signals {
+            if let Ok(args) = signal.args()
+                && !args.sleep
+            {
+                thread::sleep(WAKEUP_SYNC_DELAY);
+                let states = midi::collect_led_states(&config);
+                if let Ok(mut guard) = conn.lock() {
+                    midi::flash_all_leds(&mut guard);
+                    midi::apply_led_states(&mut guard, &states);
                 }
             }
         }
     });
+}
 
-    // 2. Active Audio LED Blinking thread
-    if config_arc.enable_blinking {
-        let blink_conn = Arc::clone(&shared_conn);
-        let blink_config = Arc::clone(&config_arc);
-        thread::spawn(move || {
-            let mut toggle = false;
-            loop {
-                toggle = !toggle;
-                if let Ok(mut conn) = blink_conn.lock() {
-                    for (_, mapping) in &blink_config.mappings {
-                        if let Mapping::App { target, blink_led: Some(led_id) } = mapping {
-                            if audio::is_app_emitting_audio(target) {
-                                set_led(&mut conn, *led_id, toggle);
-                            } else {
-                                let is_static = blink_config.static_leds.contains(led_id);
-                                set_led(&mut conn, *led_id, is_static);
-                            }
-                        }
-                    }
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-        });
+fn spawn_blink_monitor(conn: SharedMidiOut, config: &Config) {
+    if !config.enable_blinking || !config.has_blink_mappings() {
+        return;
     }
 
-    // 3. PulseAudio External Change Monitor
-    let pulse_conn = Arc::clone(&shared_conn);
-    let pulse_config = Arc::clone(&config_arc);
+    let targets: Vec<(String, u8, bool)> = config
+        .mappings
+        .values()
+        .filter_map(|mapping| match mapping {
+            Mapping::App {
+                target,
+                blink_led: Some(led_id),
+            } => Some((target.clone(), *led_id, config.is_static_led(*led_id))),
+            _ => None,
+        })
+        .collect();
+
+    thread::spawn(move || {
+        let mut toggle = false;
+        let mut updates = Vec::with_capacity(targets.len());
+
+        loop {
+            toggle = !toggle;
+            // Fetch sink-inputs once per tick outside the MIDI output mutex
+            let inputs = audio::get_sink_inputs();
+
+            updates.clear();
+            for (target, led_id, is_static) in &targets {
+                let on = if audio::is_app_emitting_audio_in(&inputs, target) {
+                    toggle
+                } else {
+                    *is_static
+                };
+                updates.push((*led_id, on));
+            }
+
+            if let Ok(mut guard) = conn.lock() {
+                midi::apply_led_states(&mut guard, &updates);
+            }
+
+            thread::sleep(BLINK_INTERVAL);
+        }
+    });
+}
+
+fn spawn_pulse_monitor(sync_tx: Sender<()>) {
     thread::spawn(move || {
         loop {
             if let Ok(mut child) = Command::new("pactl")
@@ -134,122 +157,162 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 if let Some(stdout) = child.stdout.take() {
                     let reader = BufReader::new(stdout);
-                    for line in reader.lines() {
-                        if let Ok(l) = line {
-                            if l.contains("change") && (l.contains("sink") || l.contains("source")) {
-                                thread::sleep(Duration::from_millis(100));
-                                if let Ok(mut conn) = pulse_conn.lock() {
-                                    midi::sync_all_leds(&mut conn, &pulse_config);
-                                }
-                            }
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("change")
+                            && (line.contains("sink") || line.contains("source"))
+                        {
+                            let _ = sync_tx.send(());
                         }
                     }
                 }
+                let _ = child.wait();
             }
-            // If pactl subscribe exited, wait a bit before retrying
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(RECONNECT_DELAY);
         }
     });
+}
 
-    // 4. MIDI Input Event Loop
-    let last_vols = Arc::new(Mutex::new(HashMap::<u8, i32>::new()));
-    let loop_conn = Arc::clone(&shared_conn);
-    let loop_config = Arc::clone(&config_arc);
-    let loop_last_vols = Arc::clone(&last_vols);
-    let loop_dbus = Arc::clone(&dbus_client);
+fn volume_changed(last_vols: &mut HashMap<u8, i32>, id: u8, vol: i32) -> bool {
+    if last_vols.get(&id) == Some(&vol) {
+        return false;
+    }
+    last_vols.insert(id, vol);
+    true
+}
 
-    let _conn_in = midi_in.connect(&in_port, "midicontrol-input", move |_, message, _| {
-        if message.len() < 3 || message[0] != CC_STATUS_BYTE {
-            return;
-        }
+fn handle_midi_cc(
+    id: u8,
+    value: u8,
+    config: &Config,
+    dbus_client: &DbusClient,
+    last_vols: &mut HashMap<u8, i32>,
+    sync_tx: &Sender<()>,
+) {
+    let Some(mapping) = config.mappings.get(&id) else {
+        return;
+    };
 
-        let id = message[1];
-        let value = message[2];
-
-        if let Some(mapping) = loop_config.mappings.get(&id) {
+    match mapping {
+        Mapping::Sink { target } => {
             let vol = midi_to_volume(value);
-
-            match mapping {
-                Mapping::Sink { target } => {
-                    {
-                        let mut lv = loop_last_vols.lock().unwrap();
-                        if lv.get(&id) == Some(&vol) {
-                            return;
-                        }
-                        lv.insert(id, vol);
-                    }
-                    audio::set_sink_volume(target, vol);
-                    osd::trigger_sink(target, vol);
-                }
-                Mapping::Source { target } => {
-                    {
-                        let mut lv = loop_last_vols.lock().unwrap();
-                        if lv.get(&id) == Some(&vol) {
-                            return;
-                        }
-                        lv.insert(id, vol);
-                    }
-                    audio::set_source_volume(target, vol);
-                    osd::trigger_source(target, vol);
-                }
-                Mapping::App { target, .. } => {
-                    {
-                        let mut lv = loop_last_vols.lock().unwrap();
-                        if lv.get(&id) == Some(&vol) {
-                            return;
-                        }
-                        lv.insert(id, vol);
-                    }
-                    audio::set_app_volume(target, vol);
-                    loop_dbus.set_mpris_volume(target, vol);
-                    osd::trigger_app(target, vol);
-                }
-                Mapping::MuteSink { target } => {
-                    if value > 0 {
-                        audio::toggle_device_mute(false, target);
-                        osd::trigger_sink(target, -1);
-                        thread::sleep(Duration::from_millis(100));
-                        if let Ok(mut conn) = loop_conn.lock() {
-                            midi::sync_all_leds(&mut conn, &loop_config);
-                        }
-                    }
-                }
-                Mapping::MuteSource { target } => {
-                    if value > 0 {
-                        audio::toggle_device_mute(true, target);
-                        thread::sleep(Duration::from_millis(100));
-                        if let Ok(mut conn) = loop_conn.lock() {
-                            midi::sync_all_leds(&mut conn, &loop_config);
-                        }
-                    }
-                }
-                Mapping::MuteApp { target } => {
-                    if value > 0 {
-                        audio::toggle_app_mute(target);
-                        thread::sleep(Duration::from_millis(100));
-                        if let Ok(mut conn) = loop_conn.lock() {
-                            midi::sync_all_leds(&mut conn, &loop_config);
-                        }
-                    }
-                }
-                Mapping::Media { .. } => {
-                    if value > 0 {
-                        if let Some(action) = mapping.media_action() {
-                            if action == MediaAction::DefaultSink {
-                                audio::switch_next_default_sink();
-                                osd::trigger_default_sink();
-                            } else {
-                                loop_dbus.send_mpris_action(action);
-                            }
-                        }
-                    }
+            if volume_changed(last_vols, id, vol) {
+                audio::set_device_volume(false, target, vol);
+                osd::trigger_sink(target, vol);
+            }
+        }
+        Mapping::Source { target } => {
+            let vol = midi_to_volume(value);
+            if volume_changed(last_vols, id, vol) {
+                audio::set_device_volume(true, target, vol);
+                osd::trigger_source(target, vol);
+            }
+        }
+        Mapping::App { target, .. } => {
+            let vol = midi_to_volume(value);
+            if volume_changed(last_vols, id, vol) {
+                audio::set_app_volume(target, vol);
+                dbus_client.set_mpris_volume(target, vol);
+                osd::trigger_app(target, vol);
+            }
+        }
+        Mapping::MuteSink { target } if value > 0 => {
+            audio::toggle_device_mute(false, target);
+            osd::trigger_sink(target, -1);
+            let _ = sync_tx.send(());
+        }
+        Mapping::MuteSource { target } if value > 0 => {
+            audio::toggle_device_mute(true, target);
+            let _ = sync_tx.send(());
+        }
+        Mapping::MuteApp { target } if value > 0 => {
+            audio::toggle_app_mute(target);
+            let _ = sync_tx.send(());
+        }
+        Mapping::Media { .. } if value > 0 => {
+            if let Some(action) = mapping.media_action() {
+                if action == MediaAction::DefaultSink {
+                    audio::switch_next_default_sink();
+                    osd::trigger_default_sink();
+                } else {
+                    dbus_client.send_mpris_action(action);
                 }
             }
         }
-    }, ())?;
+        _ => {}
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("Starte MidiKontrol-Rust v{}...", env!("CARGO_PKG_VERSION"));
+    osd::ensure_trigger_file();
+
+    let config = Arc::new(Config::load()?);
+
+    let dbus_client = match DbusClient::new() {
+        Ok(client) => Arc::new(client),
+        Err(e) => {
+            eprintln!("Warnung: Konnte Session D-Bus nicht verbinden: {e}");
+            return Err(Box::new(e));
+        }
+    };
+
+    let (midi_in, midi_out, in_port, out_port) = connect_nanokontrol();
+    let conn_out = midi_out.connect(&out_port, "midicontrol-leds")?;
+    let shared_conn = Arc::new(Mutex::new(conn_out));
+
+    // Initial LED animation and sync
+    {
+        let states = midi::collect_led_states(&config);
+        if let Ok(mut guard) = shared_conn.lock() {
+            midi::flash_all_leds(&mut guard);
+            midi::apply_led_states(&mut guard, &states);
+        }
+    }
+
+    let sync_tx = spawn_led_sync_worker(Arc::clone(&shared_conn), Arc::clone(&config));
+    spawn_sleep_monitor(Arc::clone(&shared_conn), Arc::clone(&config));
+    spawn_blink_monitor(Arc::clone(&shared_conn), &config);
+    spawn_pulse_monitor(sync_tx.clone());
+
+    let mut last_vols = HashMap::<u8, i32>::new();
+    let loop_config = Arc::clone(&config);
+    let loop_dbus = Arc::clone(&dbus_client);
+
+    let _conn_in = midi_in.connect(
+        &in_port,
+        "midicontrol-input",
+        move |_, message, ()| {
+            if message.len() < 3 || message[0] != CC_STATUS_BYTE {
+                return;
+            }
+            handle_midi_cc(
+                message[1],
+                message[2],
+                &loop_config,
+                &loop_dbus,
+                &mut last_vols,
+                &sync_tx,
+            );
+        },
+        (),
+    )?;
 
     println!("System aktiv. Monitoring läuft...");
     loop {
         thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_volume_changed_deduplication() {
+        let mut cache = HashMap::new();
+        assert!(volume_changed(&mut cache, 16, 50));
+        assert!(!volume_changed(&mut cache, 16, 50));
+        assert!(volume_changed(&mut cache, 16, 51));
+        assert!(volume_changed(&mut cache, 17, 50));
     }
 }

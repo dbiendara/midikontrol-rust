@@ -8,18 +8,43 @@ import Quickshell.Wayland
 ShellRoot {
     id: root
 
-    // Voxtype-matched palette (mirrors /usr/share/voxtype/quickshell/voxtype-shared/Theme.qml)
-    readonly property color bgColor: Qt.rgba(0.10, 0.10, 0.12, 0.90)
-    readonly property color borderColor: Qt.rgba(1.0, 1.0, 1.0, 0.08)
-    readonly property color accentColor: Qt.rgba(0.40, 0.78, 1.00, 1.0)
-    readonly property color streamingColor: "#61afef"
-    readonly property color muteColor: "#e06c75"
+    // GlobalThemes-reactive palette (follows ~/scripts/GlobalThemes/.active_theme, fallback: Voxtype blue)
+    readonly property color defaultAccentColor: Qt.rgba(0.40, 0.78, 1.00, 1.0)
+    property string activeThemeId: ""
+    property color themeAccent: defaultAccentColor
+    property string themeBgOverride: ""
+    property string themeBorderOverride: ""
+    property string themeSecondaryOverride: ""
+    property string themeMuteOverride: ""
+    property string themeTextOverride: ""
+    property string themeMutedTextOverride: ""
+
+    readonly property color accentColor: themeAccent
+    readonly property color streamingColor: themeSecondaryOverride.length > 0
+        ? themeSecondaryOverride
+        : Qt.rgba(accentColor.r * 0.85, accentColor.g * 0.85, accentColor.b * 0.85, 0.85)
+    readonly property color bgColor: themeBgOverride.length > 0
+        ? themeBgOverride
+        : Qt.rgba(
+            0.08 + accentColor.r * 0.06,
+            0.08 + accentColor.g * 0.06,
+            0.10 + accentColor.b * 0.06,
+            0.92
+        )
+    readonly property color borderColor: themeBorderOverride.length > 0
+        ? themeBorderOverride
+        : Qt.rgba(accentColor.r, accentColor.g, accentColor.b, 0.26)
+    readonly property color muteColor: themeMuteOverride.length > 0 ? themeMuteOverride : "#e06c75"
     readonly property color activeGreen: Qt.rgba(0.30, 0.85, 0.45, 1.0)
     readonly property color activeMid: Qt.rgba(0.95, 0.80, 0.30, 1.0)
     readonly property color activeHigh: Qt.rgba(0.95, 0.35, 0.30, 1.0)
-    readonly property color textColor: "#dcdfe4"
-    readonly property color mutedTextColor: "#abb2bf"
+    readonly property color textColor: themeTextOverride.length > 0 ? themeTextOverride : "#dcdfe4"
+    readonly property color mutedTextColor: themeMutedTextOverride.length > 0 ? themeMutedTextOverride : "#abb2bf"
     readonly property color peakCapColor: "#FCFBF8"
+
+    function withAlpha(c, alpha) {
+        return Qt.rgba(c.r, c.g, c.b, alpha);
+    }
 
     // Whether the OSD is currently requested to be visible (drives fade in/out)
     property bool osdVisible: false
@@ -29,6 +54,7 @@ ShellRoot {
     property int activePercent: -1
     property bool _triggerInitialized: false
     property double _lastTriggerTs: 0
+    property int _lastDefaultSinkId: -1
 
     // Live audio peak levels and playing flags per sink node.id (populated only while OSD is visible)
     property var sinkPeaks: ({})
@@ -46,6 +72,33 @@ ShellRoot {
     readonly property string midiConfigPath: {
         const home = Quickshell.env("HOME");
         return (home && home.length > 0 ? home : "/home/dennis") + "/.config/midicontrol/config.json";
+    }
+
+    readonly property string globalThemesDir: {
+        const home = Quickshell.env("HOME");
+        return (home && home.length > 0 ? home : "/home/dennis") + "/scripts/GlobalThemes";
+    }
+
+    function parseGlobalTheme(raw) {
+        if (!raw || raw.trim().length === 0) return;
+        try {
+            const theme = JSON.parse(raw);
+            if (!theme) return;
+            const accent = (theme.osd_accent && String(theme.osd_accent).trim().length > 0)
+                ? String(theme.osd_accent).trim()
+                : ((theme.icon_color && String(theme.icon_color).trim().length > 0)
+                    ? String(theme.icon_color).trim()
+                    : "");
+            root.themeAccent = accent.length > 0 ? accent : root.defaultAccentColor;
+            root.themeBgOverride = theme.osd_bg ? String(theme.osd_bg).trim() : "";
+            root.themeBorderOverride = theme.osd_border ? String(theme.osd_border).trim() : "";
+            root.themeSecondaryOverride = theme.osd_secondary ? String(theme.osd_secondary).trim() : "";
+            root.themeMuteOverride = theme.osd_mute ? String(theme.osd_mute).trim() : "";
+            root.themeTextOverride = theme.osd_text ? String(theme.osd_text).trim() : "";
+            root.themeMutedTextOverride = theme.osd_muted_text ? String(theme.osd_muted_text).trim() : "";
+        } catch (e) {
+            console.warn("midikontrol-osd: failed to parse GlobalTheme JSON:", e);
+        }
     }
 
     function setSinkPeak(nodeId, value) {
@@ -88,12 +141,23 @@ ShellRoot {
         }
     }
 
+    function sinkDisplayName(node, fallback) {
+        if (!node) return fallback || "";
+        if (node.description && node.description.length > 0) return node.description;
+        if (node.nickname && node.nickname.length > 0) return node.nickname;
+        return node.name || (fallback || "");
+    }
+
+    function matchesSinkTarget(nodeName, target) {
+        if (!nodeName || !target) return false;
+        return nodeName === target || nodeName.indexOf(target) === 0 || target.indexOf(nodeName) === 0;
+    }
+
     function sinkOrderIndex(node) {
         const nodeName = (node && node.name) ? node.name : "";
         const order = root.configuredSinkOrder;
         for (let i = 0; i < order.length; i++) {
-            const target = order[i];
-            if (nodeName === target || nodeName.indexOf(target) === 0 || target.indexOf(nodeName) === 0) {
+            if (root.matchesSinkTarget(nodeName, order[i])) {
                 return i;
             }
         }
@@ -108,6 +172,35 @@ ShellRoot {
         printErrors: false
         onFileChanged: reload()
         onLoaded: root.parseMidiConfig(text())
+    }
+
+    // Watch GlobalThemes active theme marker and load the corresponding theme JSON live
+    FileView {
+        id: activeThemeWatcher
+        path: root.globalThemesDir + "/.active_theme"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            const id = (text() || "").trim();
+            if (id.length === 0) return;
+            if (root.activeThemeId === id) {
+                themeJsonWatcher.reload();
+            } else {
+                root.activeThemeId = id;
+            }
+        }
+    }
+
+    FileView {
+        id: themeJsonWatcher
+        path: root.activeThemeId.length > 0
+            ? (root.globalThemesDir + "/themes/" + root.activeThemeId + ".json")
+            : ""
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: root.parseGlobalTheme(text())
     }
 
     // Filtered & knob-ordered list of real audio output sinks
@@ -135,6 +228,24 @@ ShellRoot {
     // Keep PipeWire node audio properties (volume, muted) actively tracked
     PwObjectTracker {
         objects: root.audioSinks
+    }
+
+    // Automatically show OSD whenever the PipeWire default sink changes
+    // (works for StreamDeck, nanoKONTROL2 CC 46, Plasma applet, wpctl/pactl, etc.)
+    Connections {
+        target: Pipewire
+        function onDefaultAudioSinkChanged() {
+            const sink = Pipewire.defaultAudioSink;
+            if (!sink) return;
+            if (root._lastDefaultSinkId === -1) {
+                // Initial bind on startup: record without popping up the OSD
+                root._lastDefaultSinkId = sink.id;
+                return;
+            }
+            if (sink.id === root._lastDefaultSinkId) return;
+            root._lastDefaultSinkId = sink.id;
+            root.triggerOsd("defaultsink", sink.name || "", root.sinkDisplayName(sink, ""), -1);
+        }
     }
 
     // Single shared peak monitor per sink (active only while OSD is shown)
@@ -248,6 +359,12 @@ ShellRoot {
             hideTimer.stop();
             root.osdVisible = false;
         }
+        function reloadTheme(): void {
+            activeThemeWatcher.reload();
+            if (themeJsonWatcher.path.length > 0) {
+                themeJsonWatcher.reload();
+            }
+        }
     }
 
     // Render in the lower third of EVERY connected screen (fullscreen transparent surface like Voxtype)
@@ -322,7 +439,45 @@ ShellRoot {
                     ColumnLayout {
                         id: mainCol
                         anchors.centerIn: parent
-                        spacing: 12
+                        spacing: 10
+
+                        // Compact header banner shown when switching the default output sink
+                        Rectangle {
+                            visible: root.activeKind === "defaultsink"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 28
+                            radius: 9
+                            color: root.withAlpha(root.accentColor, 0.14)
+                            border.width: 1
+                            border.color: root.withAlpha(root.accentColor, 0.45)
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                spacing: 8
+
+                                Text {
+                                    text: "★ Standard-Ausgang:"
+                                    font.pixelSize: 11
+                                    font.weight: Font.DemiBold
+                                    color: root.accentColor
+                                }
+
+                                Text {
+                                    readonly property string currentDefaultName: {
+                                        if (root.activeLabel && root.activeLabel.length > 0) return root.activeLabel;
+                                        return root.sinkDisplayName(Pipewire.defaultAudioSink, "");
+                                    }
+                                    text: currentDefaultName
+                                    font.pixelSize: 12
+                                    font.weight: Font.Bold
+                                    color: root.textColor
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
 
                         // Vertical sink columns side by side (ordered by midicontrol upper knobs)
                         RowLayout {
@@ -341,20 +496,14 @@ ShellRoot {
                                     readonly property bool isHighlighted: {
                                         if (root.activeKind === "defaultsink") return isDefault;
                                         if (root.activeKind !== "sink" || !root.activeTarget) return false;
-                                        return node.name === root.activeTarget
-                                            || node.name.indexOf(root.activeTarget) === 0
-                                            || root.activeTarget.indexOf(node.name) === 0;
+                                        return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
                                     readonly property bool isMuted: node.audio ? node.audio.muted : false
                                     readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0
                                     readonly property int volPercent: Math.round(volRatio * 100)
                                     readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
                                     readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
-                                    readonly property string displayName: {
-                                        if (node.description && node.description.length > 0) return node.description;
-                                        if (node.nickname && node.nickname.length > 0) return node.nickname;
-                                        return node.name || "Sink";
-                                    }
+                                    readonly property string displayName: root.sinkDisplayName(node, "Sink")
 
                                     Layout.preferredWidth: 106
                                     Layout.preferredHeight: 222
@@ -362,16 +511,16 @@ ShellRoot {
                                     implicitHeight: 222
                                     radius: 12
                                     color: isMuted
-                                        ? Qt.rgba(0.88, 0.42, 0.46, 0.10)
+                                        ? root.withAlpha(root.muteColor, 0.10)
                                         : (isHighlighted
-                                            ? Qt.rgba(0.40, 0.78, 1.00, 0.14)
-                                            : (isDefault ? Qt.rgba(0.40, 0.78, 1.00, 0.07) : Qt.rgba(1.0, 1.0, 1.0, 0.025)))
+                                            ? root.withAlpha(root.accentColor, 0.14)
+                                            : (isDefault ? root.withAlpha(root.accentColor, 0.07) : Qt.rgba(1.0, 1.0, 1.0, 0.025)))
                                     border.width: 1
                                     border.color: isMuted
-                                        ? Qt.rgba(0.88, 0.42, 0.46, 0.55)
+                                        ? root.withAlpha(root.muteColor, 0.55)
                                         : (isHighlighted
-                                            ? Qt.rgba(0.40, 0.78, 1.00, 0.65)
-                                            : (isDefault ? Qt.rgba(0.40, 0.78, 1.00, 0.35) : Qt.rgba(1.0, 1.0, 1.0, 0.05)))
+                                            ? root.withAlpha(root.accentColor, 0.65)
+                                            : (isDefault ? root.withAlpha(root.accentColor, 0.35) : Qt.rgba(1.0, 1.0, 1.0, 0.05)))
 
                                     ColumnLayout {
                                         anchors.fill: parent
@@ -392,9 +541,9 @@ ShellRoot {
                                                 Layout.preferredHeight: 16
                                                 Layout.preferredWidth: stdLabel.implicitWidth + 10
                                                 radius: 8
-                                                color: Qt.rgba(0.40, 0.78, 1.00, 0.22)
+                                                color: root.withAlpha(root.accentColor, 0.22)
                                                 border.width: 1
-                                                border.color: Qt.rgba(0.40, 0.78, 1.00, 0.65)
+                                                border.color: root.withAlpha(root.accentColor, 0.65)
 
                                                 Text {
                                                     id: stdLabel
@@ -412,9 +561,9 @@ ShellRoot {
                                                 Layout.preferredHeight: 16
                                                 Layout.preferredWidth: muteLabel.implicitWidth + 10
                                                 radius: 8
-                                                color: Qt.rgba(0.88, 0.42, 0.46, 0.24)
+                                                color: root.withAlpha(root.muteColor, 0.24)
                                                 border.width: 1
-                                                border.color: Qt.rgba(0.88, 0.42, 0.46, 0.70)
+                                                border.color: root.withAlpha(root.muteColor, 0.70)
 
                                                 Text {
                                                     id: muteLabel
@@ -432,9 +581,9 @@ ShellRoot {
                                                 Layout.preferredHeight: 16
                                                 Layout.preferredWidth: playRow.implicitWidth + 8
                                                 radius: 8
-                                                color: Qt.rgba(0.30, 0.85, 0.45, 0.20)
+                                                color: root.withAlpha(root.activeGreen, 0.20)
                                                 border.width: 1
-                                                border.color: Qt.rgba(0.30, 0.85, 0.45, 0.65)
+                                                border.color: root.withAlpha(root.activeGreen, 0.65)
 
                                                 RowLayout {
                                                     id: playRow
@@ -496,7 +645,7 @@ ShellRoot {
                                                     radius: 7
                                                     height: Math.max(0, Math.min(1.0, sinkCol.volRatio)) * parent.height
                                                     color: sinkCol.isMuted
-                                                        ? Qt.rgba(0.88, 0.42, 0.46, 0.48)
+                                                        ? root.withAlpha(root.muteColor, 0.48)
                                                         : (sinkCol.isHighlighted
                                                             ? root.accentColor
                                                             : (sinkCol.isDefault ? root.streamingColor : Qt.rgba(0.86, 0.87, 0.89, 0.48)))
@@ -592,7 +741,7 @@ ShellRoot {
                             radius: 10
                             color: Qt.rgba(1.0, 1.0, 1.0, 0.04)
                             border.width: 1
-                            border.color: Qt.rgba(0.40, 0.78, 1.00, 0.30)
+                            border.color: root.withAlpha(root.accentColor, 0.30)
 
                             RowLayout {
                                 anchors.fill: parent
