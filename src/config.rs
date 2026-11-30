@@ -29,25 +29,56 @@ impl MediaAction {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VirtualSinkConfig {
+    /// PipeWire/PulseAudio sink name (e.g. `mk_musik`).
+    pub name: String,
+    /// Human-readable description shown in KDE/pavucontrol and the OSD (e.g. `Musik`).
+    pub label: String,
+    /// Optional fixed hardware output sink names (Voicemeeter A1/A2 style).
+    /// When empty, audio routes dynamically to the current system default sink.
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    /// Optional app name matchers (e.g. `["spotify", "mpv"]`) for automatic routing.
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+impl VirtualSinkConfig {
+    /// Check whether a pre-lowercased sink-input text matches any configured auto-routing rule.
+    #[must_use]
+    pub fn matches_app(&self, haystack_lower: &str) -> bool {
+        self.apps
+            .iter()
+            .any(|pattern| matches_target(haystack_lower, pattern))
+    }
+
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        self.outputs.is_empty()
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Mapping {
     Sink {
         target: String,
     },
+    VirtualSink {
+        target: String,
+        #[serde(default)]
+        blink_led: Option<u8>,
+    },
     Source {
         target: String,
-    },
-    App {
-        target: String,
-        blink_led: Option<u8>,
     },
     MuteSink {
         target: String,
     },
-    MuteSource {
+    MuteVirtualSink {
         target: String,
     },
-    MuteApp {
+    MuteSource {
         target: String,
     },
     Media {
@@ -68,9 +99,18 @@ impl Mapping {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Config {
+    #[serde(default = "default_true")]
     pub enable_blinking: bool,
+    #[serde(default)]
     pub static_leds: Vec<u8>,
+    #[serde(default)]
+    pub virtual_sinks: Vec<VirtualSinkConfig>,
+    #[serde(default)]
     pub mappings: HashMap<u8, Mapping>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Config {
@@ -121,17 +161,23 @@ impl Config {
     }
 
     #[must_use]
-    pub fn has_mute_app_mappings(&self) -> bool {
-        self.mappings
-            .values()
-            .any(|m| matches!(m, Mapping::MuteApp { .. }))
-    }
-
-    #[must_use]
     pub fn has_blink_mappings(&self) -> bool {
         self.mappings
             .values()
-            .any(|m| matches!(m, Mapping::App { blink_led: Some(_), .. }))
+            .any(|m| matches!(m, Mapping::VirtualSink { blink_led: Some(_), .. }))
+    }
+
+    #[must_use]
+    pub fn has_auto_route_apps(&self) -> bool {
+        self.virtual_sinks.iter().any(|vs| !vs.apps.is_empty())
+    }
+
+    #[must_use]
+    pub fn virtual_sink_label<'a>(&'a self, name: &'a str) -> &'a str {
+        self.virtual_sinks
+            .iter()
+            .find(|vs| vs.name == name)
+            .map_or(name, |vs| vs.label.as_str())
     }
 }
 
@@ -150,38 +196,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_deserialize_existing_config() {
+    fn test_deserialize_virtual_sink_config() {
         let json = r#"{
             "enable_blinking": true,
             "static_leds": [41, 42],
+            "virtual_sinks": [
+                {
+                    "name": "mk_musik",
+                    "label": "Musik",
+                    "outputs": [],
+                    "apps": ["spotify", "mpv"]
+                },
+                {
+                    "name": "mk_voice",
+                    "label": "Voice",
+                    "outputs": ["alsa_output.usb.analog-stereo"]
+                }
+            ],
             "mappings": {
                 "0": { "type": "Source", "target": "easyeffects_source" },
-                "6": { "type": "App", "target": "spotify", "blink_led": 38 },
+                "2": { "type": "VirtualSink", "target": "mk_musik", "blink_led": 34 },
+                "3": { "type": "VirtualSink", "target": "mk_voice" },
                 "16": { "type": "Sink", "target": "alsa_output.pci" },
                 "41": { "type": "Media", "target": "play" },
                 "46": { "type": "Media", "target": "defaultsink" },
                 "48": { "type": "MuteSource", "target": "easyeffects_source" },
-                "54": { "type": "MuteApp", "target": "spotify" }
+                "50": { "type": "MuteVirtualSink", "target": "mk_musik" }
             }
         }"#;
 
         let cfg: Config = serde_json::from_str(json).expect("Failed to parse config");
         assert!(cfg.enable_blinking);
         assert_eq!(cfg.static_leds, vec![41, 42]);
-        assert!(cfg.is_static_led(41));
-        assert!(!cfg.is_static_led(99));
-        assert!(cfg.has_mute_app_mappings());
+        assert_eq!(cfg.virtual_sinks.len(), 2);
+        assert!(cfg.virtual_sinks[0].is_dynamic());
+        assert!(!cfg.virtual_sinks[1].is_dynamic());
+        assert!(cfg.virtual_sinks[0].matches_app("application.name = \"spotify\""));
+        assert!(!cfg.virtual_sinks[1].matches_app("application.name = \"spotify\""));
+        assert_eq!(cfg.virtual_sink_label("mk_musik"), "Musik");
+        assert_eq!(cfg.virtual_sink_label("unknown"), "unknown");
         assert!(cfg.has_blink_mappings());
-        assert_eq!(cfg.mappings.len(), 7);
+        assert!(cfg.has_auto_route_apps());
+        assert_eq!(cfg.mappings.len(), 8);
 
         let media = cfg.mappings.get(&41).unwrap();
         assert_eq!(media.media_action(), Some(MediaAction::PlayPause));
 
         let defsink = cfg.mappings.get(&46).unwrap();
         assert_eq!(defsink.media_action(), Some(MediaAction::DefaultSink));
-
-        let non_media = cfg.mappings.get(&0).unwrap();
-        assert_eq!(non_media.media_action(), None);
     }
 
     #[test]

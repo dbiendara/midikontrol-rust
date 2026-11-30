@@ -60,8 +60,14 @@ ShellRoot {
     property var sinkPeaks: ({})
     property var sinkPlaying: ({})
 
-    // Ordered list of sink target strings from ~/.config/midicontrol/config.json (upper knobs, sorted by MIDI CC ID)
-    property var configuredSinkOrder: []
+    // Ordered lists from ~/.config/midicontrol/config.json
+    // - configuredHardwareOrder: upper knobs (type === "Sink", sorted by MIDI CC ID)
+    // - configuredVirtualOrder: lower faders (type === "VirtualSink", sorted by MIDI CC ID)
+    // - virtualSinkMeta: map of sink_name -> { label, outputs }
+    property var configuredHardwareOrder: []
+    property var configuredVirtualOrder: []
+    property var virtualSinkMeta: ({})
+    property int configRevision: 0
 
     readonly property string triggerFilePath: {
         const xdg = Quickshell.env("XDG_RUNTIME_DIR");
@@ -118,34 +124,82 @@ ShellRoot {
         if (!raw || raw.trim().length === 0) return;
         try {
             const cfg = JSON.parse(raw);
-            if (!cfg || !cfg.mappings) return;
-            const entries = [];
-            const keys = Object.keys(cfg.mappings);
-            for (let i = 0; i < keys.length; i++) {
-                const cc = parseInt(keys[i], 10);
-                const mapping = cfg.mappings[keys[i]];
-                if (mapping && mapping.type === "Sink" && mapping.target) {
-                    entries.push({ cc: isNaN(cc) ? 9999 : cc, target: String(mapping.target) });
+            if (!cfg) return;
+
+            const vMeta = {};
+            const vList = Array.isArray(cfg.virtual_sinks) ? cfg.virtual_sinks : [];
+            for (let i = 0; i < vList.length; i++) {
+                const vs = vList[i];
+                if (vs && vs.name) {
+                    vMeta[String(vs.name)] = {
+                        label: vs.label ? String(vs.label) : String(vs.name),
+                        outputs: Array.isArray(vs.outputs) ? vs.outputs : []
+                    };
                 }
             }
-            entries.sort(function(a, b) {
-                return a.cc - b.cc;
-            });
-            const ordered = [];
-            for (let j = 0; j < entries.length; j++) {
-                ordered.push(entries[j].target);
+
+            const hwEntries = [];
+            const virtEntries = [];
+            if (cfg.mappings) {
+                const keys = Object.keys(cfg.mappings);
+                for (let i = 0; i < keys.length; i++) {
+                    const cc = parseInt(keys[i], 10);
+                    const mapping = cfg.mappings[keys[i]];
+                    if (!mapping || !mapping.target) continue;
+                    const entry = { cc: isNaN(cc) ? 9999 : cc, target: String(mapping.target) };
+                    if (mapping.type === "Sink") {
+                        hwEntries.push(entry);
+                    } else if (mapping.type === "VirtualSink") {
+                        virtEntries.push(entry);
+                    }
+                }
             }
-            root.configuredSinkOrder = ordered;
+
+            hwEntries.sort(function(a, b) { return a.cc - b.cc; });
+            virtEntries.sort(function(a, b) { return a.cc - b.cc; });
+
+            const hwOrdered = [];
+            for (let j = 0; j < hwEntries.length; j++) hwOrdered.push(hwEntries[j].target);
+
+            const virtOrdered = [];
+            for (let j = 0; j < virtEntries.length; j++) virtOrdered.push(virtEntries[j].target);
+            // Append any configured virtual sinks not yet mapped to a fader
+            for (let j = 0; j < vList.length; j++) {
+                const name = vList[j] && vList[j].name ? String(vList[j].name) : "";
+                if (name.length > 0 && virtOrdered.indexOf(name) === -1) {
+                    virtOrdered.push(name);
+                }
+            }
+
+            root.virtualSinkMeta = vMeta;
+            root.configuredHardwareOrder = hwOrdered;
+            root.configuredVirtualOrder = virtOrdered;
+            root.configRevision += 1;
         } catch (e) {
             console.warn("midikontrol-osd: failed to parse config.json:", e);
         }
     }
 
+    function isVirtualSinkName(nodeName) {
+        if (!nodeName) return false;
+        if (root.virtualSinkMeta && root.virtualSinkMeta[nodeName]) return true;
+        return root.configuredVirtualOrder.indexOf(nodeName) !== -1;
+    }
+
     function sinkDisplayName(node, fallback) {
         if (!node) return fallback || "";
+        const meta = root.virtualSinkMeta[node.name || ""];
+        if (meta && meta.label && meta.label.length > 0) return meta.label;
         if (node.description && node.description.length > 0) return node.description;
         if (node.nickname && node.nickname.length > 0) return node.nickname;
         return node.name || (fallback || "");
+    }
+
+    function virtualSinkRouteTag(nodeName) {
+        const meta = root.virtualSinkMeta[nodeName || ""];
+        if (!meta || !meta.outputs || meta.outputs.length === 0) return "→ STD";
+        if (meta.outputs.length === 1) return "→ BUS";
+        return "→ " + meta.outputs.length + "× BUS";
     }
 
     function matchesSinkTarget(nodeName, target) {
@@ -153,18 +207,17 @@ ShellRoot {
         return nodeName === target || nodeName.indexOf(target) === 0 || target.indexOf(nodeName) === 0;
     }
 
-    function sinkOrderIndex(node) {
+    function orderIndexIn(node, orderList) {
         const nodeName = (node && node.name) ? node.name : "";
-        const order = root.configuredSinkOrder;
-        for (let i = 0; i < order.length; i++) {
-            if (root.matchesSinkTarget(nodeName, order[i])) {
+        for (let i = 0; i < orderList.length; i++) {
+            if (root.matchesSinkTarget(nodeName, orderList[i])) {
                 return i;
             }
         }
         return 1000 + (node && node.id ? node.id : 0);
     }
 
-    // Read midicontrol config.json to keep sink order synced with upper knobs (CC 16, 17, 18, 19, 20, ...)
+    // Read midicontrol config.json to keep knobs & faders synced with nanoKONTROL2 order
     FileView {
         id: configWatcher
         path: root.midiConfigPath
@@ -203,9 +256,9 @@ ShellRoot {
         onLoaded: root.parseGlobalTheme(text())
     }
 
-    // Filtered & knob-ordered list of real audio output sinks
-    readonly property var audioSinks: {
-        const _orderDep = root.configuredSinkOrder.length;
+    // Top row: Hardware output sinks (nanoKONTROL2 upper knobs)
+    readonly property var hardwareSinks: {
+        const _rev = root.configRevision;
         const result = [];
         const allNodes = Pipewire.nodes.values;
         for (let i = 0; i < allNodes.length; i++) {
@@ -213,32 +266,59 @@ ShellRoot {
             if (!node || !node.isSink || node.isStream || !node.audio) {
                 continue;
             }
-            const nameLower = (node.name || "").toLowerCase();
+            const name = node.name || "";
+            const nameLower = name.toLowerCase();
             if (nameLower.indexOf("easyeffects") !== -1 || nameLower === "stereo_to_5.1") {
+                continue;
+            }
+            if (root.isVirtualSinkName(name)) {
                 continue;
             }
             result.push(node);
         }
         result.sort(function(a, b) {
-            return root.sinkOrderIndex(a) - root.sinkOrderIndex(b);
+            return root.orderIndexIn(a, root.configuredHardwareOrder) - root.orderIndexIn(b, root.configuredHardwareOrder);
         });
         return result;
     }
 
-    // Keep PipeWire node audio properties (volume, muted) actively tracked
+    // Bottom row: Virtual mixer sinks (nanoKONTROL2 lower faders)
+    readonly property var virtualSinks: {
+        const _rev = root.configRevision;
+        const result = [];
+        const allNodes = Pipewire.nodes.values;
+        for (let i = 0; i < allNodes.length; i++) {
+            const node = allNodes[i];
+            if (!node || !node.isSink || node.isStream || !node.audio) {
+                continue;
+            }
+            if (!root.isVirtualSinkName(node.name || "")) {
+                continue;
+            }
+            result.push(node);
+        }
+        result.sort(function(a, b) {
+            return root.orderIndexIn(a, root.configuredVirtualOrder) - root.orderIndexIn(b, root.configuredVirtualOrder);
+        });
+        return result;
+    }
+
+    readonly property var allTrackedSinks: {
+        return root.hardwareSinks.concat(root.virtualSinks);
+    }
+
+    // Keep PipeWire node audio properties (volume, muted) actively tracked for both rows
     PwObjectTracker {
-        objects: root.audioSinks
+        objects: root.allTrackedSinks
     }
 
     // Automatically show OSD whenever the PipeWire default sink changes
-    // (works for StreamDeck, nanoKONTROL2 CC 46, Plasma applet, wpctl/pactl, etc.)
     Connections {
         target: Pipewire
         function onDefaultAudioSinkChanged() {
             const sink = Pipewire.defaultAudioSink;
             if (!sink) return;
             if (root._lastDefaultSinkId === -1) {
-                // Initial bind on startup: record without popping up the OSD
                 root._lastDefaultSinkId = sink.id;
                 return;
             }
@@ -250,7 +330,7 @@ ShellRoot {
 
     // Single shared peak monitor per sink (active only while OSD is shown)
     Variants {
-        model: root.audioSinks
+        model: root.allTrackedSinks
 
         QtObject {
             id: monitorHolder
@@ -262,7 +342,6 @@ ShellRoot {
                 enabled: root.osdVisible
                 onPeakChanged: {
                     const p = isNaN(peak) ? 0.0 : peak;
-                    // Boost low-level signal slightly so quiet music still shows clearly
                     const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
                     root.setSinkPeak(monitorHolder.nodeId, visual);
                     if (p > 0.0015) {
@@ -296,7 +375,7 @@ ShellRoot {
 
     Timer {
         id: hideTimer
-        interval: 2000
+        interval: 2200
         repeat: false
         onTriggered: root.osdVisible = false
     }
@@ -367,7 +446,7 @@ ShellRoot {
         }
     }
 
-    // Render in the lower third of EVERY connected screen (fullscreen transparent surface like Voxtype)
+    // Render in the lower area of EVERY connected screen (fullscreen transparent surface)
     Variants {
         model: Quickshell.screens
 
@@ -409,12 +488,15 @@ ShellRoot {
                 Rectangle {
                     id: card
 
-                    width: Math.max(240, mainCol.implicitWidth + 28)
+                    width: Math.max(280, mainCol.implicitWidth + 32)
                     height: mainCol.implicitHeight + 28
 
-                    // Horizontally centered, positioned in the lower third (~76% down, matching Voxtype)
+                    // Horizontally centered, positioned neatly in the lower third
                     x: Math.round((parent.width - width) / 2)
-                    y: Math.round(parent.height * 0.76 - height / 2) + (root.osdVisible ? 0 : 10)
+                    y: Math.min(
+                        parent.height - height - 28,
+                        Math.round(parent.height * 0.72 - height / 2)
+                    ) + (root.osdVisible ? 0 : 10)
 
                     Behavior on y {
                         NumberAnimation {
@@ -423,7 +505,7 @@ ShellRoot {
                         }
                     }
 
-                    radius: 14
+                    radius: 16
                     color: root.bgColor
                     border.width: 1
                     border.color: root.borderColor
@@ -479,17 +561,20 @@ ShellRoot {
                             }
                         }
 
-                        // Vertical sink columns side by side (ordered by midicontrol upper knobs)
+                        // ============================================================
+                        // TOP ROW: Hardware Sinks as Rotary Knobs (nanoKONTROL2 Knobs)
+                        // ============================================================
                         RowLayout {
-                            id: sinksRow
+                            id: knobsRow
+                            visible: root.hardwareSinks.length > 0
                             Layout.alignment: Qt.AlignHCenter
                             spacing: 10
 
                             Repeater {
-                                model: root.audioSinks
+                                model: root.hardwareSinks
 
                                 Rectangle {
-                                    id: sinkCol
+                                    id: knobCol
                                     required property var modelData
                                     readonly property var node: modelData
                                     readonly property bool isDefault: Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
@@ -499,16 +584,16 @@ ShellRoot {
                                         return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
                                     readonly property bool isMuted: node.audio ? node.audio.muted : false
-                                    readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0
-                                    readonly property int volPercent: Math.round(volRatio * 100)
+                                    readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? Math.max(0, Math.min(1.0, node.audio.volume)) : 0
+                                    readonly property int volPercent: Math.round((node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0) * 100)
                                     readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
                                     readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
-                                    readonly property string displayName: root.sinkDisplayName(node, "Sink")
+                                    readonly property string displayName: root.sinkDisplayName(node, "Ausgang")
 
-                                    Layout.preferredWidth: 106
-                                    Layout.preferredHeight: 222
-                                    implicitWidth: 106
-                                    implicitHeight: 222
+                                    Layout.preferredWidth: 112
+                                    Layout.preferredHeight: 146
+                                    implicitWidth: 112
+                                    implicitHeight: 146
                                     radius: 12
                                     color: isMuted
                                         ? root.withAlpha(root.muteColor, 0.10)
@@ -524,69 +609,296 @@ ShellRoot {
 
                                     ColumnLayout {
                                         anchors.fill: parent
-                                        anchors.margins: 9
-                                        spacing: 6
+                                        anchors.margins: 8
+                                        spacing: 4
 
-                                        // Top status badges: Default ("★ STD"), Playing ("●"), Mute ("🔇")
+                                        // Top status badges
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            Layout.preferredHeight: 18
+                                            Layout.preferredHeight: 16
                                             spacing: 4
 
                                             Item { Layout.fillWidth: true }
 
-                                            // Default sink badge
                                             Rectangle {
-                                                visible: sinkCol.isDefault
-                                                Layout.preferredHeight: 16
-                                                Layout.preferredWidth: stdLabel.implicitWidth + 10
-                                                radius: 8
+                                                visible: knobCol.isDefault
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: hwStdLabel.implicitWidth + 8
+                                                radius: 7
                                                 color: root.withAlpha(root.accentColor, 0.22)
                                                 border.width: 1
                                                 border.color: root.withAlpha(root.accentColor, 0.65)
 
                                                 Text {
-                                                    id: stdLabel
+                                                    id: hwStdLabel
                                                     anchors.centerIn: parent
                                                     text: "★ STD"
-                                                    font.pixelSize: 9
+                                                    font.pixelSize: 8
                                                     font.weight: Font.Bold
                                                     color: root.accentColor
                                                 }
                                             }
 
-                                            // Muted badge
                                             Rectangle {
-                                                visible: sinkCol.isMuted
-                                                Layout.preferredHeight: 16
-                                                Layout.preferredWidth: muteLabel.implicitWidth + 10
-                                                radius: 8
+                                                visible: knobCol.isMuted
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: hwMuteLabel.implicitWidth + 8
+                                                radius: 7
                                                 color: root.withAlpha(root.muteColor, 0.24)
                                                 border.width: 1
                                                 border.color: root.withAlpha(root.muteColor, 0.70)
 
                                                 Text {
-                                                    id: muteLabel
+                                                    id: hwMuteLabel
                                                     anchors.centerIn: parent
-                                                    text: "🔇 STUMM"
-                                                    font.pixelSize: 9
+                                                    text: "🔇"
+                                                    font.pixelSize: 8
                                                     font.weight: Font.Bold
                                                     color: root.muteColor
                                                 }
                                             }
 
-                                            // Active audio playback indicator badge
                                             Rectangle {
-                                                visible: sinkCol.isPlaying
-                                                Layout.preferredHeight: 16
-                                                Layout.preferredWidth: playRow.implicitWidth + 8
-                                                radius: 8
+                                                visible: knobCol.isPlaying
+                                                Layout.preferredWidth: 7
+                                                Layout.preferredHeight: 7
+                                                radius: 4
+                                                color: knobCol.livePeak > 0.85
+                                                    ? root.activeHigh
+                                                    : (knobCol.livePeak > 0.60 ? root.activeMid : root.activeGreen)
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        // Rotary Knob Dial (Canvas)
+                                        Item {
+                                            Layout.alignment: Qt.AlignHCenter
+                                            Layout.preferredWidth: 72
+                                            Layout.preferredHeight: 72
+
+                                            Canvas {
+                                                id: knobCanvas
+                                                anchors.fill: parent
+
+                                                property real ratio: knobCol.volRatio
+                                                property bool muted: knobCol.isMuted
+                                                property bool highlighted: knobCol.isHighlighted
+                                                property bool isDef: knobCol.isDefault
+                                                property real peak: knobCol.livePeak
+                                                property color accent: root.accentColor
+
+                                                onRatioChanged: requestPaint()
+                                                onMutedChanged: requestPaint()
+                                                onHighlightedChanged: requestPaint()
+                                                onIsDefChanged: requestPaint()
+                                                onPeakChanged: requestPaint()
+                                                onAccentChanged: requestPaint()
+                                                onVisibleChanged: if (visible) requestPaint()
+                                                Component.onCompleted: requestPaint()
+
+                                                onPaint: {
+                                                    const ctx = getContext("2d");
+                                                    ctx.reset();
+                                                    const w = width;
+                                                    const h = height;
+                                                    const cx = w / 2;
+                                                    const cy = h / 2;
+                                                    const r = Math.min(w, h) / 2 - 7;
+
+                                                    // 270-degree sweep: from 135 deg (bottom-left) to 405 deg (bottom-right)
+                                                    const startAngle = Math.PI * 0.75;
+                                                    const sweep = Math.PI * 1.5;
+                                                    const endAngle = startAngle + sweep;
+                                                    const valAngle = startAngle + sweep * ratio;
+
+                                                    // Outer subtle VU ring when audio is playing
+                                                    if (!muted && peak > 0.02) {
+                                                        const vuEnd = startAngle + sweep * Math.min(1.0, peak);
+                                                        ctx.beginPath();
+                                                        ctx.arc(cx, cy, r + 4, startAngle, vuEnd, false);
+                                                        ctx.lineWidth = 2.2;
+                                                        ctx.lineCap = "round";
+                                                        ctx.strokeStyle = peak > 0.85
+                                                            ? root.activeHigh
+                                                            : (peak > 0.60 ? root.activeMid : root.activeGreen);
+                                                        ctx.stroke();
+                                                    }
+
+                                                    // Background arc track
+                                                    ctx.beginPath();
+                                                    ctx.arc(cx, cy, r, startAngle, endAngle, false);
+                                                    ctx.lineWidth = 5.5;
+                                                    ctx.lineCap = "round";
+                                                    ctx.strokeStyle = "rgba(255, 255, 255, 0.10)";
+                                                    ctx.stroke();
+
+                                                    // Filled value arc
+                                                    if (ratio > 0.005) {
+                                                        ctx.beginPath();
+                                                        ctx.arc(cx, cy, r, startAngle, valAngle, false);
+                                                        ctx.lineWidth = 5.5;
+                                                        ctx.lineCap = "round";
+                                                        ctx.strokeStyle = muted
+                                                            ? root.withAlpha(root.muteColor, 0.55)
+                                                            : (highlighted ? root.accentColor : (isDef ? root.streamingColor : "rgba(220, 223, 228, 0.55)"));
+                                                        ctx.stroke();
+                                                    }
+
+                                                    // Inner rotary dial cap
+                                                    ctx.beginPath();
+                                                    ctx.arc(cx, cy, r - 8, 0, Math.PI * 2, false);
+                                                    ctx.fillStyle = "rgba(255, 255, 255, 0.05)";
+                                                    ctx.fill();
+                                                    ctx.lineWidth = 1;
+                                                    ctx.strokeStyle = highlighted
+                                                        ? root.withAlpha(root.accentColor, 0.45)
+                                                        : "rgba(255, 255, 255, 0.10)";
+                                                    ctx.stroke();
+
+                                                    // Pointer tick on knob edge
+                                                    const px = cx + Math.cos(valAngle) * (r - 12);
+                                                    const py = cy + Math.sin(valAngle) * (r - 12);
+                                                    const pxOut = cx + Math.cos(valAngle) * (r - 8);
+                                                    const pyOut = cy + Math.sin(valAngle) * (r - 8);
+                                                    ctx.beginPath();
+                                                    ctx.moveTo(px, py);
+                                                    ctx.lineTo(pxOut, pyOut);
+                                                    ctx.lineWidth = 2.4;
+                                                    ctx.lineCap = "round";
+                                                    ctx.strokeStyle = muted
+                                                        ? root.muteColor
+                                                        : (highlighted ? root.peakCapColor : root.textColor);
+                                                    ctx.stroke();
+                                                }
+                                            }
+
+                                            // Center percentage readout inside the knob
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: knobCol.isMuted ? "🔇" : (knobCol.volPercent + "%")
+                                                font.pixelSize: 11
+                                                font.weight: Font.Bold
+                                                font.family: "monospace"
+                                                color: knobCol.isMuted
+                                                    ? root.muteColor
+                                                    : (knobCol.isHighlighted ? root.accentColor : root.textColor)
+                                            }
+                                        }
+
+                                        // Hardware sink label
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: knobCol.displayName
+                                            font.pixelSize: 10
+                                            font.weight: knobCol.isHighlighted || knobCol.isDefault ? Font.DemiBold : Font.Normal
+                                            color: knobCol.isMuted ? root.mutedTextColor : root.textColor
+                                            horizontalAlignment: Text.AlignHCenter
+                                            maximumLineCount: 2
+                                            wrapMode: Text.Wrap
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtle separator between Knobs (Outputs) and Faders (Virtual Channels)
+                        Rectangle {
+                            visible: root.hardwareSinks.length > 0 && root.virtualSinks.length > 0
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Qt.rgba(1.0, 1.0, 1.0, 0.08)
+                        }
+
+                        // ============================================================
+                        // BOTTOM ROW: Virtual Sinks as Vertical Faders (nanoKONTROL2 Faders)
+                        // ============================================================
+                        RowLayout {
+                            id: fadersRow
+                            visible: root.virtualSinks.length > 0
+                            Layout.alignment: Qt.AlignHCenter
+                            spacing: 10
+
+                            Repeater {
+                                model: root.virtualSinks
+
+                                Rectangle {
+                                    id: faderCol
+                                    required property var modelData
+                                    readonly property var node: modelData
+                                    readonly property bool isHighlighted: {
+                                        if (root.activeKind !== "virtual_sink" || !root.activeTarget) return false;
+                                        return root.matchesSinkTarget(node.name, root.activeTarget);
+                                    }
+                                    readonly property bool isMuted: node.audio ? node.audio.muted : false
+                                    readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? Math.max(0, Math.min(1.0, node.audio.volume)) : 0
+                                    readonly property int volPercent: Math.round((node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0) * 100)
+                                    readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
+                                    readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
+                                    readonly property string displayName: root.sinkDisplayName(node, "Kanal")
+                                    readonly property string routeTag: root.virtualSinkRouteTag(node.name)
+
+                                    Layout.preferredWidth: 112
+                                    Layout.preferredHeight: 214
+                                    implicitWidth: 112
+                                    implicitHeight: 214
+                                    radius: 12
+                                    color: isMuted
+                                        ? root.withAlpha(root.muteColor, 0.10)
+                                        : (isHighlighted
+                                            ? root.withAlpha(root.accentColor, 0.14)
+                                            : Qt.rgba(1.0, 1.0, 1.0, 0.025))
+                                    border.width: 1
+                                    border.color: isMuted
+                                        ? root.withAlpha(root.muteColor, 0.55)
+                                        : (isHighlighted
+                                            ? root.withAlpha(root.accentColor, 0.65)
+                                            : Qt.rgba(1.0, 1.0, 1.0, 0.05))
+
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 9
+                                        spacing: 5
+
+                                        // Top status badges: Muted / Active
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 16
+                                            spacing: 4
+
+                                            Item { Layout.fillWidth: true }
+
+                                            Rectangle {
+                                                visible: faderCol.isMuted
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: fMuteLabel.implicitWidth + 8
+                                                radius: 7
+                                                color: root.withAlpha(root.muteColor, 0.24)
+                                                border.width: 1
+                                                border.color: root.withAlpha(root.muteColor, 0.70)
+
+                                                Text {
+                                                    id: fMuteLabel
+                                                    anchors.centerIn: parent
+                                                    text: "🔇 STUMM"
+                                                    font.pixelSize: 8
+                                                    font.weight: Font.Bold
+                                                    color: root.muteColor
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                visible: faderCol.isPlaying
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: fPlayRow.implicitWidth + 8
+                                                radius: 7
                                                 color: root.withAlpha(root.activeGreen, 0.20)
                                                 border.width: 1
                                                 border.color: root.withAlpha(root.activeGreen, 0.65)
 
                                                 RowLayout {
-                                                    id: playRow
+                                                    id: fPlayRow
                                                     anchors.centerIn: parent
                                                     spacing: 3
 
@@ -598,9 +910,8 @@ ShellRoot {
                                                     }
 
                                                     Text {
-                                                        visible: !sinkCol.isDefault
                                                         text: "AKTIV"
-                                                        font.pixelSize: 9
+                                                        font.pixelSize: 8
                                                         font.weight: Font.Bold
                                                         color: root.activeGreen
                                                     }
@@ -610,71 +921,103 @@ ShellRoot {
                                             Item { Layout.fillWidth: true }
                                         }
 
-                                        // Percentage readout (still shown when muted so you know the level)
+                                        // Percentage readout
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
-                                            text: (sinkCol.isMuted ? "🔇 " : "") + sinkCol.volPercent + "%"
+                                            text: (faderCol.isMuted ? "🔇 " : "") + faderCol.volPercent + "%"
                                             font.pixelSize: 12
                                             font.weight: Font.DemiBold
                                             font.family: "monospace"
-                                            color: sinkCol.isMuted
+                                            color: faderCol.isMuted
                                                 ? root.muteColor
-                                                : (sinkCol.isHighlighted ? root.accentColor : root.textColor)
+                                                : (faderCol.isHighlighted ? root.accentColor : root.textColor)
                                         }
 
-                                        // Middle: vertical volume bar + live audio VU meter side by side
+                                        // Vertical Fader + Tactile Cap + Live VU Meter
                                         RowLayout {
                                             Layout.alignment: Qt.AlignHCenter
                                             Layout.fillHeight: true
-                                            spacing: 5
+                                            spacing: 8
 
-                                            // Volume bar (fills bottom-to-top)
-                                            Rectangle {
-                                                id: barTrack
+                                            Item {
+                                                id: faderArea
                                                 Layout.fillHeight: true
-                                                Layout.preferredWidth: 14
-                                                radius: 7
-                                                color: Qt.rgba(1.0, 1.0, 1.0, 0.08)
-                                                clip: true
+                                                Layout.preferredWidth: 24
 
+                                                // Fader slot track
                                                 Rectangle {
-                                                    id: barFill
-                                                    anchors.left: parent.left
-                                                    anchors.right: parent.right
+                                                    id: faderTrack
+                                                    anchors.horizontalCenter: parent.horizontalCenter
+                                                    anchors.top: parent.top
                                                     anchors.bottom: parent.bottom
-                                                    radius: 7
-                                                    height: Math.max(0, Math.min(1.0, sinkCol.volRatio)) * parent.height
-                                                    color: sinkCol.isMuted
-                                                        ? root.withAlpha(root.muteColor, 0.48)
-                                                        : (sinkCol.isHighlighted
-                                                            ? root.accentColor
-                                                            : (sinkCol.isDefault ? root.streamingColor : Qt.rgba(0.86, 0.87, 0.89, 0.48)))
+                                                    anchors.topMargin: 5
+                                                    anchors.bottomMargin: 5
+                                                    width: 8
+                                                    radius: 4
+                                                    color: Qt.rgba(1.0, 1.0, 1.0, 0.09)
+                                                    clip: true
 
-                                                    Behavior on height {
+                                                    Rectangle {
+                                                        anchors.left: parent.left
+                                                        anchors.right: parent.right
+                                                        anchors.bottom: parent.bottom
+                                                        radius: 4
+                                                        height: faderCol.volRatio * parent.height
+                                                        color: faderCol.isMuted
+                                                            ? root.withAlpha(root.muteColor, 0.50)
+                                                            : (faderCol.isHighlighted ? root.accentColor : root.streamingColor)
+
+                                                        Behavior on height {
+                                                            NumberAnimation {
+                                                                duration: 60
+                                                                easing.type: Easing.OutQuad
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Tactile nanoKONTROL2 Fader Cap
+                                                Rectangle {
+                                                    id: faderCap
+                                                    width: 22
+                                                    height: 10
+                                                    radius: 3
+                                                    anchors.horizontalCenter: parent.horizontalCenter
+                                                    y: (1.0 - faderCol.volRatio) * (parent.height - height)
+                                                    color: faderCol.isMuted
+                                                        ? root.muteColor
+                                                        : (faderCol.isHighlighted ? root.peakCapColor : "#d8dce3")
+                                                    border.width: 1
+                                                    border.color: Qt.rgba(0, 0, 0, 0.45)
+
+                                                    Behavior on y {
                                                         NumberAnimation {
                                                             duration: 60
                                                             easing.type: Easing.OutQuad
                                                         }
                                                     }
 
-                                                    // Crisp Voxtype-style peak cap tick
+                                                    // Center groove line on fader cap
                                                     Rectangle {
-                                                        visible: barFill.height >= 4 && !sinkCol.isMuted
+                                                        anchors.verticalCenter: parent.verticalCenter
                                                         anchors.left: parent.left
                                                         anchors.right: parent.right
-                                                        anchors.top: parent.top
+                                                        anchors.leftMargin: 4
+                                                        anchors.rightMargin: 4
                                                         height: 2
                                                         radius: 1
-                                                        color: sinkCol.isHighlighted ? root.peakCapColor : Qt.rgba(1.0, 1.0, 1.0, 0.55)
+                                                        color: faderCol.isHighlighted ? root.accentColor : Qt.rgba(0, 0, 0, 0.40)
                                                     }
                                                 }
                                             }
 
-                                            // Live audio activity VU meter (shows real-time playback on this sink)
+                                            // Live audio activity VU meter
                                             Rectangle {
                                                 id: vuTrack
                                                 Layout.fillHeight: true
                                                 Layout.preferredWidth: 5
+                                                Layout.topMargin: 5
+                                                Layout.bottomMargin: 5
                                                 radius: 3
                                                 color: Qt.rgba(1.0, 1.0, 1.0, 0.06)
                                                 clip: true
@@ -684,10 +1027,10 @@ ShellRoot {
                                                     anchors.right: parent.right
                                                     anchors.bottom: parent.bottom
                                                     radius: 3
-                                                    height: sinkCol.isMuted ? 0 : Math.max(0, Math.min(1.0, sinkCol.livePeak)) * parent.height
-                                                    color: sinkCol.livePeak > 0.85
+                                                    height: faderCol.isMuted ? 0 : Math.max(0, Math.min(1.0, faderCol.livePeak)) * parent.height
+                                                    color: faderCol.livePeak > 0.85
                                                         ? root.activeHigh
-                                                        : (sinkCol.livePeak > 0.60 ? root.activeMid : root.activeGreen)
+                                                        : (faderCol.livePeak > 0.60 ? root.activeMid : root.activeGreen)
 
                                                     Behavior on height {
                                                         NumberAnimation {
@@ -699,33 +1042,30 @@ ShellRoot {
                                             }
                                         }
 
-                                        // Bottom: sink name + bottom status bar
+                                        // Bottom: Virtual channel name + routing badge
                                         ColumnLayout {
                                             Layout.fillWidth: true
-                                            spacing: 4
+                                            spacing: 2
 
                                             Text {
                                                 Layout.fillWidth: true
-                                                text: sinkCol.displayName
+                                                text: faderCol.displayName
                                                 font.pixelSize: 11
-                                                font.weight: sinkCol.isHighlighted || sinkCol.isDefault ? Font.DemiBold : Font.Normal
-                                                color: sinkCol.isMuted ? root.mutedTextColor : root.textColor
+                                                font.weight: faderCol.isHighlighted ? Font.Bold : Font.DemiBold
+                                                color: faderCol.isMuted ? root.mutedTextColor : root.textColor
                                                 horizontalAlignment: Text.AlignHCenter
-                                                maximumLineCount: 2
-                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 1
                                                 elide: Text.ElideRight
                                             }
 
-                                            Rectangle {
-                                                Layout.alignment: Qt.AlignHCenter
-                                                Layout.preferredWidth: sinkCol.isDefault ? 34 : (sinkCol.isPlaying ? 18 : 6)
-                                                Layout.preferredHeight: 3
-                                                radius: 2
-                                                color: sinkCol.isMuted
-                                                    ? root.muteColor
-                                                    : (sinkCol.isDefault
-                                                        ? root.accentColor
-                                                        : (sinkCol.isPlaying ? root.activeGreen : Qt.rgba(1.0, 1.0, 1.0, 0.12)))
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: faderCol.routeTag
+                                                font.pixelSize: 9
+                                                font.family: "monospace"
+                                                color: root.mutedTextColor
+                                                horizontalAlignment: Text.AlignHCenter
+                                                elide: Text.ElideRight
                                             }
                                         }
                                     }
@@ -733,9 +1073,9 @@ ShellRoot {
                             }
                         }
 
-                        // Compact horizontal strip below if a microphone (source) or app volume was changed
+                        // Compact horizontal strip below if a microphone (source) volume was changed
                         Rectangle {
-                            visible: (root.activeKind === "source" || root.activeKind === "app") && root.activeLabel.length > 0 && root.activePercent >= 0
+                            visible: root.activeKind === "source" && root.activeLabel.length > 0 && root.activePercent >= 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: 34
                             radius: 10
@@ -750,7 +1090,7 @@ ShellRoot {
                                 spacing: 10
 
                                 Text {
-                                    text: root.activeKind === "source" ? "🎙️" : "🎵"
+                                    text: "🎙️"
                                     font.pixelSize: 13
                                 }
 

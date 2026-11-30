@@ -4,7 +4,7 @@ mod dbus;
 mod midi;
 mod osd;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -92,6 +92,7 @@ fn spawn_sleep_monitor(conn: SharedMidiOut, config: Arc<Config>) {
                 && !args.sleep
             {
                 thread::sleep(WAKEUP_SYNC_DELAY);
+                audio::sync_virtual_sinks(&config.virtual_sinks);
                 let states = midi::collect_led_states(&config);
                 if let Ok(mut guard) = conn.lock() {
                     midi::flash_all_leds(&mut guard);
@@ -111,7 +112,7 @@ fn spawn_blink_monitor(conn: SharedMidiOut, config: &Config) {
         .mappings
         .values()
         .filter_map(|mapping| match mapping {
-            Mapping::App {
+            Mapping::VirtualSink {
                 target,
                 blink_led: Some(led_id),
             } => Some((target.clone(), *led_id, config.is_static_led(*led_id))),
@@ -125,12 +126,13 @@ fn spawn_blink_monitor(conn: SharedMidiOut, config: &Config) {
 
         loop {
             toggle = !toggle;
-            // Fetch sink-inputs once per tick outside the MIDI output mutex
+            // Fetch sink-inputs and sink IDs once per tick outside the MIDI output mutex
             let inputs = audio::get_sink_inputs();
+            let sink_ids = audio::get_sink_id_map();
 
             updates.clear();
             for (target, led_id, is_static) in &targets {
-                let on = if audio::is_app_emitting_audio_in(&inputs, target) {
+                let on = if audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target) {
                     toggle
                 } else {
                     *is_static
@@ -147,8 +149,11 @@ fn spawn_blink_monitor(conn: SharedMidiOut, config: &Config) {
     });
 }
 
-fn spawn_pulse_monitor(sync_tx: Sender<()>) {
+fn spawn_pulse_monitor(sync_tx: Sender<()>, config: Arc<Config>) {
     thread::spawn(move || {
+        let mut routed_ids = HashSet::new();
+        audio::auto_route_apps(&config.virtual_sinks, &mut routed_ids);
+
         loop {
             if let Ok(mut child) = Command::new("pactl")
                 .arg("subscribe")
@@ -162,6 +167,15 @@ fn spawn_pulse_monitor(sync_tx: Sender<()>) {
                             && (line.contains("sink") || line.contains("source"))
                         {
                             let _ = sync_tx.send(());
+                        }
+                        if line.contains("change") && line.contains("server") {
+                            audio::reroute_dynamic_loopbacks_to_default(&config.virtual_sinks);
+                        }
+                        if config.has_auto_route_apps()
+                            && line.contains("sink-input")
+                            && (line.contains("new") || line.contains("change"))
+                        {
+                            audio::auto_route_apps(&config.virtual_sinks, &mut routed_ids);
                         }
                     }
                 }
@@ -200,6 +214,13 @@ fn handle_midi_cc(
                 osd::trigger_sink(target, vol);
             }
         }
+        Mapping::VirtualSink { target, .. } => {
+            let vol = midi_to_volume(value);
+            if volume_changed(last_vols, id, vol) {
+                audio::set_device_volume(false, target, vol);
+                osd::trigger_virtual_sink(target, config.virtual_sink_label(target), vol);
+            }
+        }
         Mapping::Source { target } => {
             let vol = midi_to_volume(value);
             if volume_changed(last_vols, id, vol) {
@@ -207,31 +228,24 @@ fn handle_midi_cc(
                 osd::trigger_source(target, vol);
             }
         }
-        Mapping::App { target, .. } => {
-            let vol = midi_to_volume(value);
-            if volume_changed(last_vols, id, vol) {
-                audio::set_app_volume(target, vol);
-                dbus_client.set_mpris_volume(target, vol);
-                osd::trigger_app(target, vol);
-            }
-        }
         Mapping::MuteSink { target } if value > 0 => {
             audio::toggle_device_mute(false, target);
             osd::trigger_sink(target, -1);
+            let _ = sync_tx.send(());
+        }
+        Mapping::MuteVirtualSink { target } if value > 0 => {
+            audio::toggle_device_mute(false, target);
+            osd::trigger_virtual_sink(target, config.virtual_sink_label(target), -1);
             let _ = sync_tx.send(());
         }
         Mapping::MuteSource { target } if value > 0 => {
             audio::toggle_device_mute(true, target);
             let _ = sync_tx.send(());
         }
-        Mapping::MuteApp { target } if value > 0 => {
-            audio::toggle_app_mute(target);
-            let _ = sync_tx.send(());
-        }
         Mapping::Media { .. } if value > 0 => {
             if let Some(action) = mapping.media_action() {
                 if action == MediaAction::DefaultSink {
-                    audio::switch_next_default_sink();
+                    audio::switch_next_default_sink(&config.virtual_sinks);
                     osd::trigger_default_sink();
                 } else {
                     dbus_client.send_mpris_action(action);
@@ -247,6 +261,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     osd::ensure_trigger_file();
 
     let config = Arc::new(Config::load()?);
+
+    println!(
+        "Synchronisiere {} virtuelle Sinks...",
+        config.virtual_sinks.len()
+    );
+    audio::sync_virtual_sinks(&config.virtual_sinks);
 
     let dbus_client = match DbusClient::new() {
         Ok(client) => Arc::new(client),
@@ -272,7 +292,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sync_tx = spawn_led_sync_worker(Arc::clone(&shared_conn), Arc::clone(&config));
     spawn_sleep_monitor(Arc::clone(&shared_conn), Arc::clone(&config));
     spawn_blink_monitor(Arc::clone(&shared_conn), &config);
-    spawn_pulse_monitor(sync_tx.clone());
+    spawn_pulse_monitor(sync_tx.clone(), Arc::clone(&config));
 
     let mut last_vols = HashMap::<u8, i32>::new();
     let loop_config = Arc::clone(&config);

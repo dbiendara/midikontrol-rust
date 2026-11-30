@@ -10,13 +10,23 @@ from tkinter import messagebox, ttk
 import mido
 
 SERVICE_NAME = "midicontrol.service"
-DEFAULT_APPS = ("spotify", "firefox", "vivaldi", "mpv", "discord")
-MAPPING_TYPES = ("App", "MuteApp", "Sink", "Source", "MuteSink", "MuteSource", "Media", "None")
+DEFAULT_APPS = ("spotify", "firefox", "vivaldi", "mpv", "discord", "steam", "obs")
+MAPPING_TYPES = (
+    "VirtualSink",
+    "MuteVirtualSink",
+    "Sink",
+    "MuteSink",
+    "Source",
+    "MuteSource",
+    "Media",
+    "None",
+)
 MEDIA_TARGETS = ("play", "stop", "prev", "next", "defaultsink")
 
 COLORS = {
     "unassigned": ("#424242", "white"),
     "mapping": ("#2e7d32", "white"),
+    "virtual": ("#00695c", "white"),
     "static": ("#1565c0", "white"),
     "both": ("#6a1b9a", "white"),
     "blink": ("#ff8f00", "black"),
@@ -36,6 +46,12 @@ LED_NAMES = {
 }
 
 _APP_NAME_RE = re.compile(r'application\.name\s*=\s*"([^"]+)"')
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify_sink_name(label: str) -> str:
+    slug = _SLUG_RE.sub("_", label.strip().lower()).strip("_")
+    return f"mk_{slug}" if slug else "mk_kanal"
 
 
 def get_config_path() -> Path:
@@ -60,8 +76,8 @@ def _parse_short_device_names(output: str) -> list[str]:
 class MidiConfigApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("nanoKONTROL2 Visual Configurator")
-        self.root.geometry("1300x750")
+        self.root.title("nanoKONTROL2 Visual Configurator (Voicemeeter Edition)")
+        self.root.geometry("1340x780")
 
         self.config_path = get_config_path()
         self.config: dict = {}
@@ -79,9 +95,32 @@ class MidiConfigApp:
                 self.config = json.load(f)
             self.config.setdefault("enable_blinking", True)
             self.config.setdefault("static_leds", [])
+            self.config.setdefault("virtual_sinks", [])
             self.config.setdefault("mappings", {})
         except (OSError, json.JSONDecodeError):
-            self.config = {"enable_blinking": True, "static_leds": [], "mappings": {}}
+            self.config = {
+                "enable_blinking": True,
+                "static_leds": [],
+                "virtual_sinks": [],
+                "mappings": {},
+            }
+
+    def virtual_sink_names(self) -> set[str]:
+        return {
+            vs["name"]
+            for vs in self.config.get("virtual_sinks", [])
+            if isinstance(vs, dict) and vs.get("name")
+        }
+
+    def virtual_sink_label(self, name: str) -> str:
+        for vs in self.config.get("virtual_sinks", []):
+            if vs.get("name") == name:
+                return vs.get("label") or name
+        return name
+
+    def hardware_sinks(self) -> list[str]:
+        virt = self.virtual_sink_names()
+        return [s for s in self.system_sinks if s not in virt]
 
     def refresh_system_audio(self) -> None:
         try:
@@ -100,10 +139,14 @@ class MidiConfigApp:
         try:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             with self.config_path.open("w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2)
+                json.dump(self.config, f, indent=2, ensure_ascii=False)
                 f.write("\n")
             subprocess.run(["systemctl", "--user", "restart", SERVICE_NAME], check=False)
-            messagebox.showinfo("Erfolg", "Konfiguration gespeichert und Dienst neu gestartet.")
+            messagebox.showinfo(
+                "Erfolg",
+                "Konfiguration gespeichert und Dienst neu gestartet.\n"
+                "Virtuelle Sinks wurden in PipeWire synchronisiert.",
+            )
         except OSError as err:
             messagebox.showerror("Fehler", f"Konfiguration konnte nicht gespeichert werden: {err}")
 
@@ -124,11 +167,17 @@ class MidiConfigApp:
         top.pack(fill="x")
 
         ttk.Button(top, text="Anlern-Modus (Service STOP)", command=self.start_learn_mode).pack(side="left")
+        ttk.Button(
+            top,
+            text=f"Virtuelle Sinks ({len(self.config.get('virtual_sinks', []))})",
+            command=self.open_virtual_sinks_manager,
+        ).pack(side="left", padx=(10, 0))
 
         legend = ttk.Frame(top)
         legend.pack(side="left", padx=20)
         legend_items = [
-            ("Mapping", *COLORS["mapping"]),
+            ("Hardware/Media", *COLORS["mapping"]),
+            ("Virtueller Sink", *COLORS["virtual"]),
             ("Statisch", *COLORS["static"]),
             ("Beides", *COLORS["both"]),
             ("Blink-Indikator", *COLORS["blink"]),
@@ -174,6 +223,7 @@ class MidiConfigApp:
         for i in range(8):
             col = ttk.LabelFrame(chan_frame, text=f"Ch {i + 1}", padding=5)
             col.grid(row=0, column=i, padx=3, sticky="nsew")
+            chan_frame.columnconfigure(i, weight=1)
             self.create_ctrl(col, 16 + i, "Knob")
             self.create_ctrl(col, i, "Fader")
             self.create_ctrl(col, 32 + i, "S")
@@ -182,12 +232,16 @@ class MidiConfigApp:
 
     def create_ctrl(self, parent: tk.Widget, midi_id: int, label: str, **pack_opts) -> None:
         mid_str = str(midi_id)
-        has_map = mid_str in self.config["mappings"]
+        mapping = self.config["mappings"].get(mid_str)
+        has_map = mapping is not None
+        is_virtual = has_map and mapping.get("type") in ("VirtualSink", "MuteVirtualSink")
         is_stat = midi_id in self.config["static_leds"]
         is_blink_target = any(m.get("blink_led") == midi_id for m in self.config["mappings"].values())
 
         if has_map and is_stat:
             color, fg_color = COLORS["both"]
+        elif is_virtual:
+            color, fg_color = COLORS["virtual"]
         elif has_map:
             color, fg_color = COLORS["mapping"]
         elif is_stat:
@@ -202,7 +256,13 @@ class MidiConfigApp:
             else:
                 hl_color = COLORS["blink"][0]
 
-        display_text = f"{label}\n{midi_id}" + ("\n[B]" if is_blink_target else "")
+        subtitle = ""
+        if is_virtual and mapping:
+            subtitle = f"\n{self.virtual_sink_label(mapping.get('target', ''))[:12]}"
+        elif has_map and mapping and mapping.get("type") == "Media":
+            subtitle = f"\n{mapping.get('target', '')[:12]}"
+
+        display_text = f"{label}\n{midi_id}{subtitle}" + ("\n[B]" if is_blink_target else "")
         btn = tk.Button(
             parent,
             text=display_text,
@@ -221,13 +281,235 @@ class MidiConfigApp:
             pack_opts.setdefault("pady", 1)
         btn.pack(**pack_opts)
 
+    # ------------------------------------------------------------------
+    # Virtual Sinks Manager
+    # ------------------------------------------------------------------
+    def open_virtual_sinks_manager(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Virtuelle Sinks verwalten")
+        win.geometry("680x440")
+        win.transient(self.root)
+
+        ttk.Label(
+            win,
+            text="Virtuelle Mixer-Kanäle (Voicemeeter-Stil)",
+            font=("Arial", 11, "bold"),
+        ).pack(pady=(10, 4))
+        ttk.Label(
+            win,
+            text="Jeder virtuelle Sink erscheint in KDE / pavucontrol als eigener Ausgang und kann auf Fader gelegt werden.",
+            font=("Arial", 9),
+        ).pack(pady=(0, 8))
+
+        cols = ("label", "name", "routing", "apps")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=11)
+        tree.heading("label", text="Anzeigename")
+        tree.heading("name", text="Sink-ID")
+        tree.heading("routing", text="Ausgang (Routing)")
+        tree.heading("apps", text="Auto-Routing Apps")
+        tree.column("label", width=130)
+        tree.column("name", width=120)
+        tree.column("routing", width=180)
+        tree.column("apps", width=200)
+        tree.pack(fill="both", expand=True, padx=12, pady=5)
+
+        def populate() -> None:
+            tree.delete(*tree.get_children())
+            for idx, vs in enumerate(self.config.get("virtual_sinks", [])):
+                outputs = vs.get("outputs") or []
+                routing = "Dynamisch (Standard-Ausgang)" if not outputs else f"Fest ({len(outputs)}): {', '.join(outputs)}"
+                apps = ", ".join(vs.get("apps") or []) or "Manuell (KDE/pavucontrol)"
+                tree.insert("", tk.END, iid=str(idx), values=(vs.get("label", ""), vs.get("name", ""), routing, apps))
+
+        def selected_index() -> int | None:
+            sel = tree.selection()
+            return int(sel[0]) if sel else None
+
+        def add_sink() -> None:
+            self._edit_virtual_sink_dialog(win, None, populate)
+
+        def edit_sink() -> None:
+            idx = selected_index()
+            if idx is None:
+                messagebox.showwarning("Hinweis", "Bitte zuerst einen virtuellen Sink auswählen.", parent=win)
+                return
+            self._edit_virtual_sink_dialog(win, idx, populate)
+
+        def delete_sink() -> None:
+            idx = selected_index()
+            if idx is None:
+                return
+            vs = self.config["virtual_sinks"][idx]
+            if not messagebox.askyesno(
+                "Löschen",
+                f"Virtuellen Sink '{vs.get('label')}' ({vs.get('name')}) wirklich löschen?",
+                parent=win,
+            ):
+                return
+            removed_name = vs.get("name")
+            self.config["virtual_sinks"].pop(idx)
+            # Remove orphaned mappings referencing this virtual sink
+            to_remove = [
+                k
+                for k, m in self.config["mappings"].items()
+                if m.get("type") in ("VirtualSink", "MuteVirtualSink") and m.get("target") == removed_name
+            ]
+            for k in to_remove:
+                self.config["mappings"].pop(k, None)
+            populate()
+            self.setup_ui()
+
+        btn_row = ttk.Frame(win, padding=10)
+        btn_row.pack(fill="x")
+        ttk.Button(btn_row, text="+ Neuer Virtueller Sink", command=add_sink).pack(side="left")
+        ttk.Button(btn_row, text="Bearbeiten", command=edit_sink).pack(side="left", padx=8)
+        ttk.Button(btn_row, text="Löschen", command=delete_sink).pack(side="left")
+        ttk.Button(btn_row, text="Schließen", command=win.destroy).pack(side="right")
+
+        tree.bind("<Double-1>", lambda _e: edit_sink())
+        populate()
+
+    def _edit_virtual_sink_dialog(self, parent: tk.Toplevel, edit_idx: int | None, on_done) -> None:
+        existing = self.config["virtual_sinks"][edit_idx] if edit_idx is not None else None
+
+        dlg = tk.Toplevel(parent)
+        dlg.title("Virtueller Sink bearbeiten" if existing else "Neuer Virtueller Sink")
+        dlg.geometry("520x620")
+        dlg.transient(parent)
+
+        ttk.Label(dlg, text="Anzeigename (z.B. Musik, Browser, Games, Voice):").pack(anchor="w", padx=16, pady=(12, 2))
+        label_var = tk.StringVar(value=existing.get("label", "") if existing else "")
+        label_entry = ttk.Entry(dlg, textvariable=label_var)
+        label_entry.pack(fill="x", padx=16)
+
+        ttk.Label(dlg, text="Interner PipeWire-Name (z.B. mk_musik):").pack(anchor="w", padx=16, pady=(10, 2))
+        name_var = tk.StringVar(value=existing.get("name", "") if existing else "")
+        name_entry = ttk.Entry(dlg, textvariable=name_var)
+        name_entry.pack(fill="x", padx=16)
+
+        auto_slug = existing is None
+
+        def on_label_change(*_args) -> None:
+            if auto_slug:
+                name_var.set(slugify_sink_name(label_var.get()))
+
+        label_var.trace_add("write", on_label_change)
+
+        # Routing section
+        ttk.Separator(dlg, orient="horizontal").pack(fill="x", padx=16, pady=12)
+        ttk.Label(dlg, text="Audio-Routing (Ziel-Ausgang):", font=("Arial", 9, "bold")).pack(anchor="w", padx=16)
+
+        existing_outputs = list(existing.get("outputs", [])) if existing else []
+        routing_mode = tk.StringVar(value="fixed" if existing_outputs else "dynamic")
+
+        ttk.Radiobutton(
+            dlg,
+            text="Dynamisch: Folgt automatisch dem Standard-Ausgang (Default Sink)",
+            variable=routing_mode,
+            value="dynamic",
+        ).pack(anchor="w", padx=20, pady=2)
+        ttk.Radiobutton(
+            dlg,
+            text="Fest (Voicemeeter A1/A2-Bus): An ausgewählte Hardware-Ausgänge senden",
+            variable=routing_mode,
+            value="fixed",
+        ).pack(anchor="w", padx=20, pady=2)
+
+        hw_frame = ttk.Frame(dlg)
+        hw_frame.pack(fill="x", padx=24, pady=(4, 8))
+        hw_list = tk.Listbox(hw_frame, selectmode="multiple", height=4, exportselection=False)
+        hw_scroll = ttk.Scrollbar(hw_frame, orient="vertical", command=hw_list.yview)
+        hw_list.config(yscrollcommand=hw_scroll.set)
+        hw_list.pack(side="left", fill="x", expand=True)
+        hw_scroll.pack(side="right", fill="y")
+
+        all_hw = sorted(set(self.hardware_sinks()).union(existing_outputs))
+        for idx, sink in enumerate(all_hw):
+            hw_list.insert(tk.END, sink)
+            if sink in existing_outputs:
+                hw_list.select_set(idx)
+
+        def update_hw_state(*_args) -> None:
+            state = "normal" if routing_mode.get() == "fixed" else "disabled"
+            hw_list.config(state=state)
+
+        routing_mode.trace_add("write", update_hw_state)
+        update_hw_state()
+
+        # Optional Auto-Routing Apps section
+        ttk.Separator(dlg, orient="horizontal").pack(fill="x", padx=16, pady=10)
+        ttk.Label(
+            dlg,
+            text="Optionales Auto-Routing für Anwendungen (leer lassen = rein manuell):",
+            font=("Arial", 9, "bold"),
+        ).pack(anchor="w", padx=16)
+
+        app_frame = ttk.Frame(dlg)
+        app_frame.pack(fill="both", expand=True, padx=24, pady=(4, 6))
+        app_list = tk.Listbox(app_frame, selectmode="multiple", height=6, exportselection=False)
+        app_scroll = ttk.Scrollbar(app_frame, orient="vertical", command=app_list.yview)
+        app_list.config(yscrollcommand=app_scroll.set)
+        app_list.pack(side="left", fill="both", expand=True)
+        app_scroll.pack(side="right", fill="y")
+
+        existing_apps = list(existing.get("apps", [])) if existing else []
+        all_apps = sorted(set(self.running_apps).union(existing_apps))
+        for idx, app in enumerate(all_apps):
+            app_list.insert(tk.END, app)
+            if app in existing_apps:
+                app_list.select_set(idx)
+
+        ttk.Label(dlg, text="Weitere App-Namen (kommagetrennt, optional):").pack(anchor="w", padx=24)
+        extra_apps_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=extra_apps_var).pack(fill="x", padx=24, pady=(2, 10))
+
+        def save_vs() -> None:
+            lbl = label_var.get().strip()
+            name = name_var.get().strip()
+            if not lbl or not name:
+                messagebox.showerror("Fehler", "Anzeigename und interner Name dürfen nicht leer sein.", parent=dlg)
+                return
+
+            # Check duplicate names
+            for i, vs in enumerate(self.config["virtual_sinks"]):
+                if i != edit_idx and vs.get("name") == name:
+                    messagebox.showerror("Fehler", f"Ein virtueller Sink mit dem Namen '{name}' existiert bereits.", parent=dlg)
+                    return
+
+            outputs = [hw_list.get(i) for i in hw_list.curselection()] if routing_mode.get() == "fixed" else []
+            apps = [app_list.get(i) for i in app_list.curselection()]
+            for extra in extra_apps_var.get().split(","):
+                cleaned = extra.strip()
+                if cleaned and cleaned not in apps:
+                    apps.append(cleaned)
+
+            entry = {"name": name, "label": lbl, "outputs": outputs, "apps": apps}
+            if edit_idx is None:
+                self.config["virtual_sinks"].append(entry)
+            else:
+                old_name = self.config["virtual_sinks"][edit_idx].get("name")
+                self.config["virtual_sinks"][edit_idx] = entry
+                if old_name and old_name != name:
+                    for m in self.config["mappings"].values():
+                        if m.get("type") in ("VirtualSink", "MuteVirtualSink") and m.get("target") == old_name:
+                            m["target"] = name
+
+            dlg.destroy()
+            on_done()
+            self.setup_ui()
+
+        ttk.Button(dlg, text="Speichern", command=save_vs).pack(pady=(4, 14))
+
+    # ------------------------------------------------------------------
+    # MIDI Control Mapping Editor
+    # ------------------------------------------------------------------
     def edit_mapping(self, midi_id: int) -> None:
         mid_str = str(midi_id)
         current = self.config["mappings"].get(mid_str, {"type": "None", "target": ""})
 
         win = tk.Toplevel(self.root)
         win.title(f"Konfig ID {midi_id}")
-        win.geometry("500x650")
+        win.geometry("500x480")
         win.transient(self.root)
 
         ttk.Label(
@@ -245,54 +527,51 @@ class MidiConfigApp:
         type_cb = ttk.Combobox(win, textvariable=type_var, values=MAPPING_TYPES, state="readonly")
         type_cb.pack(pady=5)
 
-        ttk.Label(win, text="Ziel (Target):").pack()
-        container = ttk.Frame(win)
-        container.pack(fill="both", expand=True, padx=40, pady=5)
+        ttk.Label(win, text="Ziel (Target):").pack(pady=(8, 2))
         target_var = tk.StringVar(value=current["target"])
-        target_cb = ttk.Combobox(container, textvariable=target_var)
+        target_cb = ttk.Combobox(win, textvariable=target_var, width=48)
+        target_cb.pack(padx=30, pady=5)
 
-        list_frame = ttk.Frame(container)
-        scroll = ttk.Scrollbar(list_frame, orient="vertical")
-        app_listbox = tk.Listbox(list_frame, selectmode="multiple", yscrollcommand=scroll.set, height=8)
-        scroll.config(command=app_listbox.yview)
-
-        ttk.Label(win, text="Blink-LED (optional, nur für App):").pack(pady=(10, 0))
+        ttk.Label(win, text="Blink-LED (optional, nur für VirtualSink):").pack(pady=(12, 0))
         blink_opts = ["Keine"] + [f"{name} (ID {led_id})" for led_id, name in LED_NAMES.items() if led_id != midi_id]
         blink_var = tk.StringVar()
         curr_blink = current.get("blink_led")
         blink_var.set(f"{LED_NAMES[curr_blink]} (ID {curr_blink})" if curr_blink in LED_NAMES else "Keine")
-        blink_cb = ttk.Combobox(win, textvariable=blink_var, values=blink_opts, state="readonly")
+        blink_cb = ttk.Combobox(win, textvariable=blink_var, values=blink_opts, state="readonly", width=32)
         blink_cb.pack(pady=5)
+
+        virtual_display_to_name: dict[str, str] = {}
 
         def update_ui_elements(_event=None) -> None:
             mapping_type = type_var.get()
-            target_cb.pack_forget()
-            list_frame.pack_forget()
+            blink_cb.config(state="readonly" if mapping_type == "VirtualSink" else "disabled")
+            virtual_display_to_name.clear()
 
-            blink_cb.config(state="readonly" if mapping_type == "App" else "disabled")
-
-            if mapping_type in ("App", "MuteApp"):
-                list_frame.pack(fill="both", expand=True)
-                app_listbox.pack(side="left", fill="both", expand=True)
-                scroll.pack(side="right", fill="y")
-                app_listbox.delete(0, tk.END)
-
-                current_targets = [t.strip() for t in current["target"].split("|") if t.strip()]
-                all_apps = sorted(set(self.running_apps).union(current_targets))
-                for idx, app in enumerate(all_apps):
-                    app_listbox.insert(tk.END, app)
-                    if app in current_targets:
-                        app_listbox.select_set(idx)
+            if mapping_type in ("VirtualSink", "MuteVirtualSink"):
+                opts = []
+                selected_display = current["target"]
+                for vs in self.config.get("virtual_sinks", []):
+                    disp = f"{vs.get('label', vs['name'])} ({vs['name']})"
+                    virtual_display_to_name[disp] = vs["name"]
+                    opts.append(disp)
+                    if vs["name"] == current["target"]:
+                        selected_display = disp
+                target_cb["values"] = opts
+                target_cb.config(state="readonly" if opts else "normal")
+                if selected_display in virtual_display_to_name:
+                    target_var.set(selected_display)
+            elif mapping_type in ("Sink", "MuteSink"):
+                target_cb.config(state="normal")
+                target_cb["values"] = self.hardware_sinks()
+            elif mapping_type in ("Source", "MuteSource"):
+                target_cb.config(state="normal")
+                target_cb["values"] = self.system_sources
+            elif mapping_type == "Media":
+                target_cb.config(state="readonly")
+                target_cb["values"] = MEDIA_TARGETS
             else:
-                target_cb.pack(fill="x")
-                if mapping_type in ("Sink", "MuteSink"):
-                    target_cb["values"] = self.system_sinks
-                elif mapping_type in ("Source", "MuteSource"):
-                    target_cb["values"] = self.system_sources
-                elif mapping_type == "Media":
-                    target_cb["values"] = MEDIA_TARGETS
-                else:
-                    target_cb["values"] = []
+                target_cb.config(state="disabled")
+                target_cb["values"] = []
 
         type_cb.bind("<<ComboboxSelected>>", update_ui_elements)
         update_ui_elements()
@@ -308,14 +587,11 @@ class MidiConfigApp:
             if mapping_type == "None":
                 self.config["mappings"].pop(mid_str, None)
             else:
-                if mapping_type in ("App", "MuteApp"):
-                    final_target = "|".join(app_listbox.get(i) for i in app_listbox.curselection())
-                else:
-                    final_target = target_var.get()
-
+                raw_target = target_var.get().strip()
+                final_target = virtual_display_to_name.get(raw_target, raw_target)
                 new_map: dict = {"type": mapping_type, "target": final_target}
                 sel_blink = blink_var.get()
-                if mapping_type == "App" and sel_blink != "Keine":
+                if mapping_type == "VirtualSink" and sel_blink != "Keine":
                     new_map["blink_led"] = int(sel_blink.split("ID ")[1].replace(")", ""))
                 self.config["mappings"][mid_str] = new_map
 

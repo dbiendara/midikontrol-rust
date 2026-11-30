@@ -71,13 +71,12 @@ fn source_label(target: &str) -> &str {
     }
 }
 
-#[must_use]
-fn app_label(target: &str) -> &str {
-    target.split('|').next().unwrap_or(target).trim()
-}
-
 pub fn trigger_sink(target: &str, percent: i32) {
     write_trigger("sink", target, "", percent);
+}
+
+pub fn trigger_virtual_sink(target: &str, label: &str, percent: i32) {
+    write_trigger("virtual_sink", target, label, percent);
 }
 
 pub fn trigger_default_sink() {
@@ -86,10 +85,6 @@ pub fn trigger_default_sink() {
 
 pub fn trigger_source(target: &str, percent: i32) {
     write_trigger("source", target, source_label(target), percent);
-}
-
-pub fn trigger_app(target: &str, percent: i32) {
-    write_trigger("app", target, app_label(target), percent);
 }
 
 #[cfg(test)]
@@ -101,9 +96,6 @@ mod tests {
         assert_eq!(source_label("easyeffects_source"), "Mikrofon");
         assert_eq!(source_label("EasyEffects_Mic"), "Mikrofon");
         assert_eq!(source_label("alsa_input.usb"), "alsa_input.usb");
-
-        assert_eq!(app_label("vivaldi|firefox"), "vivaldi");
-        assert_eq!(app_label(" spotify "), "spotify");
     }
 
     #[test]

@@ -69,24 +69,13 @@ pub fn collect_led_states(config: &Config) -> Vec<(u8, bool)> {
         states.push((led_id, true));
     }
 
-    // Fetch sink-inputs at most once per sync cycle
-    let sink_inputs = config
-        .has_mute_app_mappings()
-        .then(audio::get_sink_inputs);
-
     for (&id, mapping) in &config.mappings {
         match mapping {
             Mapping::MuteSource { target } => {
                 states.push((id, audio::is_device_muted(true, target)));
             }
-            Mapping::MuteSink { target } => {
+            Mapping::MuteSink { target } | Mapping::MuteVirtualSink { target } => {
                 states.push((id, audio::is_device_muted(false, target)));
-            }
-            Mapping::MuteApp { target } => {
-                let muted = sink_inputs
-                    .as_deref()
-                    .is_some_and(|inputs| audio::is_app_muted_in(inputs, target));
-                states.push((id, muted));
             }
             _ => {}
         }

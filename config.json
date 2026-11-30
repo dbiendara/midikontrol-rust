@@ -1,11 +1,31 @@
 {
   "enable_blinking": true,
   "static_leds": [41, 42, 43, 44, 46, 32, 34, 38, 39],
+  "virtual_sinks": [
+    {
+      "name": "mk_media",
+      "label": "Media",
+      "outputs": [],
+      "apps": ["mpv"]
+    },
+    {
+      "name": "mk_musik",
+      "label": "Musik",
+      "outputs": [],
+      "apps": ["spotify"]
+    },
+    {
+      "name": "mk_browser",
+      "label": "Browser",
+      "outputs": [],
+      "apps": ["vivaldi", "firefox"]
+    }
+  ],
   "mappings": {
     "0": { "type": "Source", "target": "easyeffects_source" },
-    "2": { "type": "App", "target": "mpv" },
-    "6": { "type": "App", "target": "spotify", "blink_led": 38 },
-    "7": { "type": "App", "target": "vivaldi|firefox" },
+    "2": { "type": "VirtualSink", "target": "mk_media" },
+    "6": { "type": "VirtualSink", "target": "mk_musik", "blink_led": 38 },
+    "7": { "type": "VirtualSink", "target": "mk_browser" },
     "16": { "type": "Sink", "target": "alsa_output.pci-0000_0d_00.4.analog-stereo" },
     "17": { "type": "Sink", "target": "alsa_output.pci-0000_0d_00.4.iec958-ac3-surround-51" },
     "18": { "type": "Sink", "target": "alsa_output.usb-Burr-Brown_from_TI_USB_audio_CODEC-00.analog-stereo" },
@@ -15,6 +35,9 @@
     "43": { "type": "Media", "target": "prev" },
     "44": { "type": "Media", "target": "next" },
     "46": { "type": "Media", "target": "defaultsink" },
-    "48": { "type": "MuteSource", "target": "easyeffects_source" }
+    "48": { "type": "MuteSource", "target": "easyeffects_source" },
+    "50": { "type": "MuteVirtualSink", "target": "mk_media" },
+    "54": { "type": "MuteVirtualSink", "target": "mk_musik" },
+    "55": { "type": "MuteVirtualSink", "target": "mk_browser" }
   }
 }

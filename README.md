@@ -1,34 +1,39 @@
 # MidiKontrol-Rust
 
-MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nanoKONTROL2** with a Linux desktop environment (Wayland + PipeWire/PulseAudio, tested on KDE Plasma). It maps physical MIDI controls to system volume, application-specific volume, and media controls while providing real-time LED feedback on the controller and a custom **Quickshell** multi-sink OSD.
+MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nanoKONTROL2** with a Linux desktop environment (Wayland + PipeWire/PulseAudio, tested on KDE Plasma). It turns your MIDI controller into a **Voicemeeter-style virtual audio mixer**: you define virtual PipeWire sinks (e.g. *Musik*, *Browser*, *Games*, *Voice*), bind applications to them manually or automatically, map the virtual sinks to your physical faders, control hardware output sinks via the upper rotary knobs, and get live LED feedback plus a custom **Quickshell** nanoKONTROL2-style OSD.
 
 ## Features
 
-- **Volume Control:** Map faders and knobs to PipeWire/PulseAudio sinks, sources, or individual application streams.
-- **Media Controls:** Dedicated buttons for Play/Pause, Stop, Previous, and Next track using MPRIS (D-Bus), plus cycling the default output sink.
+- **Voicemeeter-Style Virtual Sinks:**
+  - Automatically creates and synchronizes PipeWire/PulseAudio virtual sinks (`module-null-sink` + `module-loopback`) on startup and wake from sleep.
+  - **Flexible Bus Routing:** Each virtual sink either follows the system's **Default Sink dynamically** (automatically re-routing when you switch outputs via Cycle/CC 46 or Plasma) or locks onto one or more **fixed hardware outputs** (Voicemeeter A1/A2/A3 style).
+  - **Manual + Optional Auto-Routing:** Bind any application to a virtual sink in KDE Audio Mixer / `pavucontrol` / Helvum, or define optional `apps` rules per virtual sink so new streams are routed automatically once on launch.
+- **Volume & Media Control:**
+  - Map faders to virtual sinks (`VirtualSink`), knobs to hardware outputs (`Sink`), and inputs (`Source`).
+  - Dedicated mute buttons (`MuteVirtualSink`, `MuteSink`, `MuteSource`) and MPRIS media buttons (`play`, `stop`, `prev`, `next`, `defaultsink`).
 - **LED Feedback:**
-  - **Mute Sync:** LEDs reflect the current mute status of sinks/sources/apps.
+  - **Mute Sync:** LEDs reflect the current mute status of virtual sinks, hardware sinks, and sources.
   - **Static LEDs:** Keeps specific buttons illuminated for visibility.
-  - **Activity Blinking:** LEDs can blink when a specific application is actively emitting audio (e.g., Spotify).
-  - **Startup Animation:** A "Knight Rider" style flash sequence on startup and wake from sleep.
-- **Quickshell Multi-Sink OSD:**
-  - Displays all available PipeWire output sinks side by side as vertical faders in the lower third of **every connected monitor**.
-  - **Dynamic Knob Ordering:** Automatically reads `~/.config/midicontrol/config.json` and sorts sinks to match the order of the upper knobs (by MIDI CC ID).
-  - **Live Indicators:** Shows the active default sink (`★ STD`), muted state (`🔇 STUMM`), and real-time audio output activity via PipeWire `PwNodePeakMonitor` VU meters (only active while the OSD is visible).
-  - **App & Microphone Strip:** Shows a compact bar below the sinks whenever a mapped app or microphone volume is adjusted.
-  - **Auto-Hide:** Smoothly fades out after 2 seconds and is completely click-through.
+  - **Activity Blinking:** LEDs can blink when any application is actively playing audio through a mapped virtual sink.
+  - **Startup Animation:** A randomized LED flash sequence on startup and wake from sleep.
+- **Quickshell nanoKONTROL2 OSD:**
+  - Mirrors the physical layout of the KORG nanoKONTROL2 in the lower third of **every connected monitor**:
+    - **Top Row (Rotary Knobs):** Hardware output sinks rendered as 270° rotary dials with live VU activity rings, `★ STD` default badge, and mute indicators.
+    - **Bottom Row (Vertical Faders):** Virtual sinks rendered as vertical faders with tactile fader caps, live VU meters, routing badges (`→ STD` / `→ BUS`), and activity badges.
+  - **Dynamic Ordering:** Automatically reads `~/.config/midicontrol/config.json` and sorts knobs and faders by their MIDI CC IDs.
+  - **Microphone Strip:** Shows a compact bar below the mixer whenever a microphone (`Source`) is adjusted.
+  - **Auto-Hide:** Smoothly fades out after 2.2 seconds and is completely click-through.
 - **System Integration:**
-  - **Sleep/Wake Support:** Automatically resyncs LED states when the system wakes from sleep using `zbus` (`login1`).
-  - **Real-time Monitoring:** Listens for external volume changes (via `pactl subscribe`) and updates LEDs accordingly.
+  - **Sleep/Wake Support:** Automatically re-syncs virtual sinks and LED states when the system wakes from sleep using `zbus` (`login1`).
+  - **Real-time Monitoring:** Listens via `pactl subscribe` for mute changes, default sink switches, and newly spawned app streams.
 
 ## Prerequisites
 
 - **Hardware:** KORG nanoKONTROL2
 - **Software:**
-  - `pactl` (PipeWire / PulseAudio)
-  - `quickshell` (for the Wayland multi-sink OSD)
+  - `pactl` (PipeWire `pipewire-pulse` / PulseAudio)
+  - `quickshell` (for the Wayland OSD)
   - Rust toolchain (for building)
-  - *Note: `qdbus6` and `dbus-send` are no longer required by the Rust daemon since v0.2.0 (native D-Bus communication via `zbus`).*
 
 ## Configuration
 
@@ -40,38 +45,64 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
 {
   "enable_blinking": true,
   "static_leds": [41, 42, 43, 44, 46],
+  "virtual_sinks": [
+    {
+      "name": "mk_musik",
+      "label": "Musik",
+      "outputs": [],
+      "apps": ["spotify", "mpv"]
+    },
+    {
+      "name": "mk_voice",
+      "label": "Voice",
+      "outputs": ["alsa_output.usb-Burr-Brown_from_TI_USB_audio_CODEC-00.analog-stereo"],
+      "apps": ["discord"]
+    }
+  ],
   "mappings": {
     "0": { "type": "Source", "target": "easyeffects_source" },
+    "6": { "type": "VirtualSink", "target": "mk_musik", "blink_led": 38 },
+    "7": { "type": "VirtualSink", "target": "mk_voice" },
     "16": { "type": "Sink", "target": "alsa_output.pci-0000_0d_00.4.analog-stereo" },
-    "6": { "type": "App", "target": "spotify", "blink_led": 38 },
     "41": { "type": "Media", "target": "play" },
-    "48": { "type": "MuteSource", "target": "easyeffects_source" }
+    "46": { "type": "Media", "target": "defaultsink" },
+    "48": { "type": "MuteSource", "target": "easyeffects_source" },
+    "54": { "type": "MuteVirtualSink", "target": "mk_musik" }
   }
 }
 ```
+
+### Virtual Sink Fields
+
+| Field | Description |
+| :--- | :--- |
+| `name` | Internal PipeWire/PulseAudio sink name (e.g. `mk_musik`). |
+| `label` | Friendly name shown in KDE Audio Mixer, `pavucontrol`, and the OSD (e.g. `Musik`). |
+| `outputs` | Optional list of hardware sink names. Empty `[]` = dynamically follows the current Default Sink. Non-empty = fixed bus routing (supports multiple outputs like Voicemeeter A1/A2). |
+| `apps` | Optional list of app name matchers (supports `\|`-separated patterns). Matching streams are auto-routed once on creation; you can still move any app manually at any time. |
 
 ### Mapping Types
 
 | Type | Target | Description |
 | :--- | :--- | :--- |
-| `Sink` | Sink Name | Sets volume for a specific output device. |
-| `Source` | Source Name | Sets volume for a specific input device. |
-| `App` | App Name | Sets volume for a specific application (supports `\|`-separated matching). |
-| `MuteSink` | Sink Name | Toggles mute for an output. |
-| `MuteSource`| Source Name | Toggles mute for an input. |
-| `MuteApp` | App Name | Toggles mute for an application. |
-| `Media` | `play`, `stop`, `prev`, `next`, `defaultsink` | Controls media players or switches the default sink. |
+| `VirtualSink` | Virtual Sink `name` | Sets volume for a virtual mixer channel (optional `blink_led`). |
+| `MuteVirtualSink` | Virtual Sink `name` | Toggles mute for a virtual mixer channel. |
+| `Sink` | Hardware Sink Name | Sets volume for a physical output device (upper knobs). |
+| `MuteSink` | Hardware Sink Name | Toggles mute for a physical output device. |
+| `Source` | Source Name | Sets volume for an input device (microphone). |
+| `MuteSource` | Source Name | Toggles mute for an input device. |
+| `Media` | `play`, `stop`, `prev`, `next`, `defaultsink` | Controls MPRIS media players or cycles the default hardware sink (excluding virtual sinks). |
 
 ### Visual Configuration Tool (GUI)
 
-A graphical configuration tool (`config_gui.py`) is included to visually inspect and map knobs, faders, and buttons:
+A graphical configuration tool (`config_gui.py`) is included to manage virtual sinks and visually map knobs, faders, and buttons:
 
 ```bash
 # Requirements: python3-tk, mido
 python3 config_gui.py
 ```
 
-It displays the physical layout of the KORG nanoKONTROL2, provides a MIDI learn mode, detects active audio devices and running applications, and can save and restart `midicontrol.service` directly.
+It displays the physical layout of the KORG nanoKONTROL2, provides a **Virtual Sinks Manager** (create/edit/delete virtual channels, dynamic vs. fixed A1/A2 routing, optional auto-routing apps), a MIDI learn mode, and can save and restart `midicontrol.service` directly.
 
 ## Quickshell OSD
 
@@ -82,47 +113,13 @@ The OSD lives in `quickshell/shell.qml` and is installed as the named Quickshell
   ```bash
   quickshell ipc -c midikontrol-osd call osd test
   ```
-- **Disabling KDE Plasma's built-in Volume OSD (optional):**
-  ```bash
-  kwriteconfig6 --file plasmaparc --group General --key VolumeOsd false
-  kwriteconfig6 --file plasmaparc --group General --key MicrophoneSensitivityOsd false
-  kwriteconfig6 --file plasmaparc --group General --key MuteOsd false
-  kwriteconfig6 --file plasmaparc --group General --key DefaultOutputDeviceOsd false
-  qdbus6 org.kde.kded6 /kded unloadModule audioshortcutsservice && qdbus6 org.kde.kded6 /kded loadModule audioshortcutsservice
-  ```
 
 ## Installation
 
-The included `install.sh` script handles everything automatically:
-1. Builds `midikontrol-rust` in release mode.
-2. Installs the binary to `~/.local/bin/midikontrol-rust` (and symlinks `midicontrol-rust`).
-3. Links `quickshell/shell.qml` to `~/.config/quickshell/midikontrol-osd/shell.qml`.
-4. Installs, enables, and restarts `midicontrol-osd.service` (`graphical-session.target`).
-5. Restarts `midicontrol.service` if present.
+The included `install.sh` script builds and installs everything automatically:
 
 ```bash
 ./install.sh
-```
-
-## Systemd Integration
-
-`midicontrol-osd.service` is installed automatically by `./install.sh` from `quickshell/midicontrol-osd.service`.
-
-For the MIDI daemon itself, create `~/.config/systemd/user/midicontrol.service`:
-
-```ini
-[Unit]
-Description=MidiControl Rust Backend für Korg nanoKONTROL2
-After=sound.target network.target
-
-[Service]
-ExecStart=%h/.local/bin/midicontrol-rust
-WorkingDirectory=%h/.config/midicontrol
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
 ```
 
 ## License

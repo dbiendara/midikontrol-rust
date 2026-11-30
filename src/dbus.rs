@@ -1,7 +1,6 @@
 use zbus::blocking::Connection;
-use zbus::zvariant::Value;
 
-use crate::config::{MediaAction, matches_target};
+use crate::config::MediaAction;
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -65,28 +64,6 @@ impl DbusClient {
                 method,
                 &(),
             );
-        }
-    }
-
-    /// Set volume for specific MPRIS player(s) matching `target_query` (supports `|` delimiter).
-    pub fn set_mpris_volume(&self, target_query: &str, percent: i32) {
-        let mpris_vol = f64::from(percent) / 100.0;
-
-        for player in self.list_mpris_players() {
-            let player_lower = player.to_lowercase();
-            if matches_target(&player_lower, target_query) {
-                let _ = self.session.call_method(
-                    Some(player.as_str()),
-                    "/org/mpris/MediaPlayer2",
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Set",
-                    &(
-                        "org.mpris.MediaPlayer2.Player",
-                        "Volume",
-                        Value::from(mpris_vol),
-                    ),
-                );
-            }
         }
     }
 }
