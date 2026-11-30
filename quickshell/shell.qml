@@ -74,6 +74,7 @@ ShellRoot {
     property var configuredSourceTargets: []
     property var virtualSinkMeta: ({})
     property var customLabels: ({})
+    property var rawMappings: ({})
     property int configRevision: 0
 
     readonly property string triggerFilePath: {
@@ -203,6 +204,7 @@ ShellRoot {
 
             root.virtualSinkMeta = vMeta;
             root.customLabels = labelsMap;
+            root.rawMappings = cfg.mappings || {};
             root.configuredHardwareOrder = hwOrdered;
             root.configuredFaderOrder = faderOrdered;
             root.configuredSourceTargets = sourceTargets;
@@ -438,6 +440,80 @@ ShellRoot {
             }
         }
         return withAudio;
+    }
+
+    // Fixed 8-channel nanoKONTROL2 slots for upper Knobs (CC 16..23)
+    readonly property var knobSlots: {
+        const _rev = root.configRevision;
+        const hw = root.hardwareSinks;
+        const slots = [];
+        for (let ch = 0; ch < 8; ch++) {
+            const cc = 16 + ch;
+            const mapping = root.rawMappings ? (root.rawMappings[String(cc)] || null) : null;
+            let matchedNode = null;
+            if (mapping && mapping.type === "Sink" && mapping.target) {
+                for (let i = 0; i < hw.length; i++) {
+                    if (hw[i] && root.matchesSinkTarget(hw[i].name, mapping.target)) {
+                        matchedNode = hw[i];
+                        break;
+                    }
+                }
+            }
+            const cfgLabel = (mapping && mapping.label && String(mapping.label).trim().length > 0)
+                ? String(mapping.label).trim()
+                : "";
+            slots.push({
+                channel: ch + 1,
+                cc: cc,
+                mapping: mapping,
+                node: matchedNode,
+                configuredLabel: cfgLabel
+            });
+        }
+        return slots;
+    }
+
+    // Fixed 8-channel nanoKONTROL2 slots for lower Faders (CC 0..7)
+    readonly property var faderSlots: {
+        const _rev = root.configRevision;
+        const faders = root.faderNodes;
+        const slots = [];
+        for (let ch = 0; ch < 8; ch++) {
+            const cc = ch;
+            const mapping = root.rawMappings ? (root.rawMappings[String(cc)] || null) : null;
+            let matchedNode = null;
+            if (mapping && mapping.target) {
+                if (mapping.type === "VirtualSink") {
+                    for (let i = 0; i < faders.length; i++) {
+                        if (faders[i] && faders[i].isSink && root.matchesSinkTarget(faders[i].name, mapping.target)) {
+                            matchedNode = faders[i];
+                            break;
+                        }
+                    }
+                } else if (mapping.type === "Source") {
+                    for (let i = 0; i < faders.length; i++) {
+                        if (faders[i] && !faders[i].isSink && root.matchesSinkTarget(faders[i].name, mapping.target)) {
+                            matchedNode = faders[i];
+                            break;
+                        }
+                    }
+                }
+            }
+            let cfgLabel = "";
+            if (mapping && mapping.label && String(mapping.label).trim().length > 0) {
+                cfgLabel = String(mapping.label).trim();
+            } else if (mapping && mapping.type === "VirtualSink" && root.virtualSinkMeta[mapping.target]) {
+                cfgLabel = root.virtualSinkMeta[mapping.target].label || "";
+            }
+            slots.push({
+                channel: ch + 1,
+                cc: cc,
+                mapping: mapping,
+                node: matchedNode,
+                configuredLabel: cfgLabel
+            });
+        }
+        return slots;
     }
 
     // Keep PipeWire node audio properties (volume, muted) actively tracked for both rows
@@ -803,33 +879,31 @@ ShellRoot {
                         }
 
                         // ============================================================
-                        // TOP ROW: Hardware Sinks as Rotary Knobs (nanoKONTROL2 Knobs)
+                        // TOP ROW: All 8 nanoKONTROL2 Rotary Knobs (Ch 1..8 / CC 16..23)
                         // ============================================================
                         RowLayout {
                             id: knobsRow
-                            visible: root.hardwareSinks.length > 0
                             Layout.alignment: Qt.AlignHCenter
-                            spacing: 10
+                            spacing: 8
 
                             Repeater {
-                                model: root.hardwareSinks
+                                model: root.knobSlots
 
                                 Rectangle {
                                     id: knobCol
                                     required property var modelData
-                                    readonly property var node: modelData
-                                    readonly property bool isDefault: Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
-                                    readonly property bool isRoutingSelected: (root.activeKind === "routing_pick" || root.activeKind === "routing_applied")
+                                    readonly property var slot: modelData
+                                    readonly property var node: slot.node
+                                    readonly property bool isAssigned: node !== null
+                                    readonly property bool isOffline: !isAssigned && slot.mapping !== null && slot.mapping.type === "Sink"
+                                    readonly property bool isDefault: isAssigned && Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
+                                    readonly property bool isRoutingSelected: isAssigned
+                                        && (root.activeKind === "routing_pick" || root.activeKind === "routing_applied")
                                         && root.nodeInTargetList(node.name, root.activeRouteTargets)
                                     readonly property bool isHighlighted: {
+                                        if (!isAssigned) return false;
                                         if (root.activeKind === "defaultsink") return isDefault;
-                                        if (root.activeKind === "routing_pick") {
-                                            if (root.activeRouteTargets.length > 0) {
-                                                return isRoutingSelected;
-                                            }
-                                            return isDefault;
-                                        }
-                                        if (root.activeKind === "routing_applied") {
+                                        if (root.activeKind === "routing_pick" || root.activeKind === "routing_applied") {
                                             if (root.activeRouteTargets.length > 0) {
                                                 return isRoutingSelected;
                                             }
@@ -838,23 +912,21 @@ ShellRoot {
                                         if (root.activeKind !== "sink" || !root.activeTarget) return false;
                                         return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
-                                    readonly property var fallbackState: root.sourceStates[node.name || ""] || null
-                                    readonly property bool isMuted: node.audio
-                                        ? node.audio.muted
-                                        : (fallbackState ? !!fallbackState.muted : false)
-                                    readonly property real rawVol: node.audio && !isNaN(node.audio.volume)
-                                        ? node.audio.volume
-                                        : (fallbackState && !isNaN(fallbackState.volume) ? fallbackState.volume : 0)
+                                    readonly property bool isMuted: isAssigned && node.audio ? node.audio.muted : false
+                                    readonly property real rawVol: isAssigned && node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0
                                     readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
                                     readonly property int volPercent: Math.round(rawVol * 100)
-                                    readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
-                                    readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
-                                    readonly property string displayName: root.sinkDisplayName(node, "Ausgang")
+                                    readonly property real livePeak: isAssigned ? (root.sinkPeaks[node.id] || 0.0) : 0.0
+                                    readonly property bool isPlaying: isAssigned && !!root.sinkPlaying[node.id] && !isMuted
+                                    readonly property string displayName: isAssigned
+                                        ? root.sinkDisplayName(node, "Ausgang")
+                                        : (isOffline && slot.configuredLabel.length > 0 ? slot.configuredLabel : ("Ch " + slot.channel))
 
-                                    Layout.preferredWidth: 112
+                                    Layout.preferredWidth: 104
                                     Layout.preferredHeight: 146
-                                    implicitWidth: 112
+                                    implicitWidth: 104
                                     implicitHeight: 146
+                                    opacity: isAssigned ? 1.0 : (isOffline ? 0.55 : 0.35)
                                     radius: 12
                                     color: isMuted
                                         ? root.withAlpha(root.muteColor, 0.10)
@@ -1056,13 +1128,17 @@ ShellRoot {
                                             // Center percentage readout inside the knob
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: knobCol.isMuted ? "🔇" : (knobCol.volPercent + "%")
-                                                font.pixelSize: 11
+                                                text: !knobCol.isAssigned
+                                                    ? (knobCol.isOffline ? "OFF" : "—")
+                                                    : (knobCol.isMuted ? "🔇" : (knobCol.volPercent + "%"))
+                                                font.pixelSize: knobCol.isAssigned ? 11 : 10
                                                 font.weight: Font.Bold
                                                 font.family: "monospace"
-                                                color: knobCol.isMuted
-                                                    ? root.muteColor
-                                                    : (knobCol.isHighlighted ? root.accentColor : root.textColor)
+                                                color: !knobCol.isAssigned
+                                                    ? root.mutedTextColor
+                                                    : (knobCol.isMuted
+                                                        ? root.muteColor
+                                                        : (knobCol.isHighlighted ? root.accentColor : root.textColor))
                                             }
                                         }
 
@@ -1085,31 +1161,31 @@ ShellRoot {
 
                         // Subtle separator between Knobs (Outputs) and Faders (Sources & Virtual Channels)
                         Rectangle {
-                            visible: root.hardwareSinks.length > 0 && root.faderNodes.length > 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
                             color: Qt.rgba(1.0, 1.0, 1.0, 0.08)
                         }
 
                         // ============================================================
-                        // BOTTOM ROW: Sources & Virtual Sinks as Vertical Faders (nanoKONTROL2 Faders)
+                        // BOTTOM ROW: All 8 nanoKONTROL2 Vertical Faders (Ch 1..8 / CC 0..7)
                         // ============================================================
                         RowLayout {
                             id: fadersRow
-                            visible: root.faderNodes.length > 0
                             Layout.alignment: Qt.AlignHCenter
-                            spacing: 10
+                            spacing: 8
 
                             Repeater {
-                                model: root.faderNodes
+                                model: root.faderSlots
 
                                 Rectangle {
                                     id: faderCol
                                     required property var modelData
-                                    readonly property var node: modelData
-                                    readonly property bool isSource: !node.isSink
+                                    readonly property var slot: modelData
+                                    readonly property var node: slot.node
+                                    readonly property bool isAssigned: node !== null
+                                    readonly property bool isSource: isAssigned && !node.isSink
                                     readonly property bool isHighlighted: {
-                                        if (!root.activeTarget) return false;
+                                        if (!isAssigned || !root.activeTarget) return false;
                                         if (isSource) {
                                             if (root.activeKind !== "source") return false;
                                         } else {
@@ -1121,25 +1197,32 @@ ShellRoot {
                                         }
                                         return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
-                                    readonly property var fallbackState: root.sourceStates[node.name || ""] || null
-                                    readonly property bool isMuted: node.audio
-                                        ? node.audio.muted
-                                        : (fallbackState ? !!fallbackState.muted : false)
-                                    readonly property real rawVol: node.audio && !isNaN(node.audio.volume)
-                                        ? node.audio.volume
-                                        : (fallbackState && !isNaN(fallbackState.volume) ? fallbackState.volume : 0)
+                                    readonly property var fallbackState: isAssigned ? (root.sourceStates[node.name || ""] || null) : null
+                                    readonly property bool isMuted: isAssigned
+                                        ? (node.audio ? node.audio.muted : (fallbackState ? !!fallbackState.muted : false))
+                                        : false
+                                    readonly property real rawVol: isAssigned
+                                        ? (node.audio && !isNaN(node.audio.volume)
+                                            ? node.audio.volume
+                                            : (fallbackState && !isNaN(fallbackState.volume) ? fallbackState.volume : 0))
+                                        : 0
                                     readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
                                     readonly property int volPercent: Math.round(rawVol * 100)
-                                    readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
-                                    readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
-                                    readonly property string displayName: root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
-                                    readonly property string routeTag: isSource ? "🎙️ INPUT" : root.virtualSinkRouteTag(node.name)
-                                    readonly property bool isSurround: !isSource && root.isSurroundVirtualSink(node.name)
+                                    readonly property real livePeak: isAssigned ? (root.sinkPeaks[node.id] || 0.0) : 0.0
+                                    readonly property bool isPlaying: isAssigned && !!root.sinkPlaying[node.id] && !isMuted
+                                    readonly property string displayName: isAssigned
+                                        ? root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
+                                        : (slot.configuredLabel.length > 0 ? slot.configuredLabel : ("Ch " + slot.channel))
+                                    readonly property string routeTag: isAssigned
+                                        ? (isSource ? "🎙️ INPUT" : root.virtualSinkRouteTag(node.name))
+                                        : "frei"
+                                    readonly property bool isSurround: isAssigned && !isSource && root.isSurroundVirtualSink(node.name)
 
-                                    Layout.preferredWidth: 112
+                                    Layout.preferredWidth: 104
                                     Layout.preferredHeight: 214
-                                    implicitWidth: 112
+                                    implicitWidth: 104
                                     implicitHeight: 214
+                                    opacity: isAssigned ? 1.0 : 0.35
                                     radius: 12
                                     color: isMuted
                                         ? root.withAlpha(root.muteColor, 0.10)
@@ -1240,13 +1323,17 @@ ShellRoot {
                                         // Percentage readout
                                         Text {
                                             Layout.alignment: Qt.AlignHCenter
-                                            text: (faderCol.isMuted ? "🔇 " : "") + faderCol.volPercent + "%"
+                                            text: !faderCol.isAssigned
+                                                ? "—"
+                                                : ((faderCol.isMuted ? "🔇 " : "") + faderCol.volPercent + "%")
                                             font.pixelSize: 12
                                             font.weight: Font.DemiBold
                                             font.family: "monospace"
-                                            color: faderCol.isMuted
-                                                ? root.muteColor
-                                                : (faderCol.isHighlighted ? root.accentColor : root.textColor)
+                                            color: !faderCol.isAssigned
+                                                ? root.mutedTextColor
+                                                : (faderCol.isMuted
+                                                    ? root.muteColor
+                                                    : (faderCol.isHighlighted ? root.accentColor : root.textColor))
                                         }
 
                                         // Vertical Fader + Tactile Cap + Live VU Meter
@@ -1295,6 +1382,7 @@ ShellRoot {
                                                 // Tactile nanoKONTROL2 Fader Cap
                                                 Rectangle {
                                                     id: faderCap
+                                                    visible: faderCol.isAssigned
                                                     width: 22
                                                     height: 10
                                                     radius: 3
