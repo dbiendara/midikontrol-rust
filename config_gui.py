@@ -19,6 +19,7 @@ MAPPING_TYPES = (
     "Source",
     "MuteSource",
     "Media",
+    "Command",
     "None",
 )
 MEDIA_TARGETS = (
@@ -569,7 +570,7 @@ class MidiConfigApp:
         target_cb = ttk.Combobox(win, textvariable=target_var, width=48)
         target_cb.pack(padx=30, pady=5)
 
-        ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source):").pack(pady=(10, 2))
+        ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source / Command):").pack(pady=(10, 2))
         label_var = tk.StringVar(value=current.get("label", ""))
         label_entry = ttk.Entry(win, textvariable=label_var, width=40)
         label_entry.pack(padx=30, pady=4)
@@ -587,7 +588,7 @@ class MidiConfigApp:
         def update_ui_elements(_event=None) -> None:
             mapping_type = type_var.get()
             blink_cb.config(state="readonly" if mapping_type == "VirtualSink" else "disabled")
-            label_entry.config(state="normal" if mapping_type in ("Sink", "Source") else "disabled")
+            label_entry.config(state="normal" if mapping_type in ("Sink", "Source", "Command") else "disabled")
             virtual_display_to_name.clear()
 
             if mapping_type in ("VirtualSink", "MuteVirtualSink"):
@@ -612,6 +613,9 @@ class MidiConfigApp:
             elif mapping_type == "Media":
                 target_cb.config(state="readonly")
                 target_cb["values"] = MEDIA_TARGETS
+            elif mapping_type == "Command":
+                target_cb.config(state="normal")
+                target_cb["values"] = ()
             else:
                 target_cb.config(state="disabled")
                 target_cb["values"] = []
@@ -634,7 +638,7 @@ class MidiConfigApp:
                 final_target = virtual_display_to_name.get(raw_target, raw_target)
                 new_map: dict = {"type": mapping_type, "target": final_target}
                 custom_label = label_var.get().strip()
-                if mapping_type in ("Sink", "Source") and custom_label:
+                if mapping_type in ("Sink", "Source", "Command") and custom_label:
                     new_map["label"] = custom_label
                 sel_blink = blink_var.get()
                 if mapping_type == "VirtualSink" and sel_blink != "Keine":

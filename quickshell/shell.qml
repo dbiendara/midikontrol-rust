@@ -741,11 +741,12 @@ ShellRoot {
                         anchors.centerIn: parent
                         spacing: 10
 
-                        // Compact header banner shown for default-sink switch or live S-button routing
+                        // Compact header banner shown for default-sink switch, live routing, or command trigger
                         Rectangle {
                             visible: root.activeKind === "defaultsink"
                                 || root.activeKind === "routing_pick"
                                 || root.activeKind === "routing_applied"
+                                || (root.activeKind === "command" && root.activeLabel.length > 0)
                             Layout.fillWidth: true
                             Layout.preferredHeight: 30
                             radius: 9
@@ -767,6 +768,9 @@ ShellRoot {
                                         if (root.activeKind === "routing_applied") {
                                             return "✓ " + root.activeLabel + " →";
                                         }
+                                        if (root.activeKind === "command") {
+                                            return "⚡ Aktion:";
+                                        }
                                         return "★ Standard-Ausgang:";
                                     }
                                     font.pixelSize: 11
@@ -781,6 +785,9 @@ ShellRoot {
                                         }
                                         if (root.activeKind === "routing_applied") {
                                             return root.formatRouteTargets(root.activeRouteTargets);
+                                        }
+                                        if (root.activeKind === "command") {
+                                            return root.activeLabel;
                                         }
                                         if (root.activeLabel && root.activeLabel.length > 0) return root.activeLabel;
                                         return root.sinkDisplayName(Pipewire.defaultAudioSink, "");

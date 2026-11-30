@@ -119,6 +119,11 @@ pub enum Mapping {
     Media {
         target: String,
     },
+    Command {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
 }
 
 impl Mapping {

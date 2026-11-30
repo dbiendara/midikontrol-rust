@@ -95,6 +95,7 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
 | `Source` | Source Name | Sets volume for an input device / microphone (optional custom OSD `label`). |
 | `MuteSource` | Source Name | Toggles mute for an input device and shows the OSD. |
 | `Media` | `play`, `stop`, `prev`, `next`, `defaultsink`, `defaultsink_next`, `defaultsink_prev`, `reset_virtual_sinks` | Controls MPRIS media players, cycles the default hardware sink in knob order, or resets all virtual sinks back to dynamic default routing (`→ STD`). |
+| `Command` | Any shell command / macro | Runs an arbitrary command or script via `sh -c` in the background (non-blocking); optional `label` displays an `⚡ Aktion:` confirmation banner in the OSD. |
 
 ### Visual Configuration Tool (GUI)
 

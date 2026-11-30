@@ -145,6 +145,10 @@ pub fn trigger_routing_applied(virtual_sink: &str, label: &str, route_targets: &
     );
 }
 
+pub fn trigger_command(label: &str) {
+    write_trigger("command", "", label, -1, None, None, None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

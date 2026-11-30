@@ -762,6 +762,26 @@ fn handle_midi_cc(
                 }
             }
         }
+        Mapping::Command { target, label } if value > 0 => {
+            let cmd = target.clone();
+            thread::spawn(move || {
+                if let Err(err) = Command::new("sh")
+                    .arg("-c")
+                    .arg(&cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    eprintln!("Fehler beim Ausführen von Befehl '{cmd}': {err}");
+                }
+            });
+            if let Some(lbl) = label
+                && !lbl.trim().is_empty()
+            {
+                osd::trigger_command(lbl.trim());
+            }
+        }
         _ => {}
     }
 }
