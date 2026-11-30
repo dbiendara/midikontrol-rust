@@ -12,6 +12,12 @@ struct OsdTrigger<'a> {
     target: &'a str,
     label: &'a str,
     percent: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    muted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_target: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u32>,
 }
 
 fn trigger_path_in(base: &str) -> PathBuf {
@@ -39,7 +45,15 @@ pub fn ensure_trigger_file() {
     }
 }
 
-fn write_trigger(kind: &str, target: &str, label: &str, percent: i32) {
+fn write_trigger(
+    kind: &str,
+    target: &str,
+    label: &str,
+    percent: i32,
+    muted: Option<bool>,
+    route_target: Option<&str>,
+    timeout_ms: Option<u32>,
+) {
     let path = trigger_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -55,6 +69,9 @@ fn write_trigger(kind: &str, target: &str, label: &str, percent: i32) {
         target,
         label,
         percent,
+        muted,
+        route_target,
+        timeout_ms,
     };
 
     if let Ok(json) = serde_json::to_string(&payload) {
@@ -72,19 +89,51 @@ fn source_label(target: &str) -> &str {
 }
 
 pub fn trigger_sink(target: &str, percent: i32) {
-    write_trigger("sink", target, "", percent);
+    write_trigger("sink", target, "", percent, None, None, None);
 }
 
 pub fn trigger_virtual_sink(target: &str, label: &str, percent: i32) {
-    write_trigger("virtual_sink", target, label, percent);
+    write_trigger("virtual_sink", target, label, percent, None, None, None);
 }
 
 pub fn trigger_default_sink() {
-    write_trigger("defaultsink", "", "", -1);
+    write_trigger("defaultsink", "", "", -1, None, None, None);
 }
 
 pub fn trigger_source(target: &str, percent: i32) {
-    write_trigger("source", target, source_label(target), percent);
+    write_trigger("source", target, source_label(target), percent, None, None, None);
+}
+
+pub fn trigger_source_mute(target: &str, muted: bool) {
+    write_trigger("source", target, source_label(target), -1, Some(muted), None, None);
+}
+
+pub fn trigger_routing_pick(virtual_sink: &str, label: &str, timeout_ms: u32) {
+    write_trigger(
+        "routing_pick",
+        virtual_sink,
+        label,
+        -1,
+        None,
+        None,
+        Some(timeout_ms),
+    );
+}
+
+pub fn trigger_routing_applied(virtual_sink: &str, label: &str, output_sink: Option<&str>) {
+    write_trigger(
+        "routing_applied",
+        virtual_sink,
+        label,
+        -1,
+        None,
+        output_sink,
+        None,
+    );
+}
+
+pub fn trigger_routing_cancelled() {
+    write_trigger("routing_cancel", "", "", -1, None, None, None);
 }
 
 #[cfg(test)]

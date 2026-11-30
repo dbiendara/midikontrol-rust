@@ -10,6 +10,7 @@ const PROP_LOOPBACK_PREFIX: &str = "midikontrol.loopback=";
 pub struct SinkInputInfo {
     pub id: u32,
     pub sink: Option<u32>,
+    pub owner_module: Option<u32>,
     pub corked: bool,
     pub text: String,
 }
@@ -18,8 +19,10 @@ impl SinkInputInfo {
     #[must_use]
     pub fn is_midikontrol_loopback(&self) -> bool {
         self.text.contains("midikontrol.loopback")
+            || self.text.contains("application.name = \"midikontrol\"")
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_dynamic_loopback(&self) -> bool {
         self.is_midikontrol_loopback()
@@ -111,6 +114,7 @@ pub fn parse_sink_inputs(output: &str) -> Vec<SinkInputInfo> {
     let mut result = Vec::new();
     let mut current_id: Option<u32> = None;
     let mut current_sink: Option<u32> = None;
+    let mut current_owner_module: Option<u32> = None;
     let mut current_corked = false;
     let mut current_text = String::new();
 
@@ -121,17 +125,21 @@ pub fn parse_sink_inputs(output: &str) -> Vec<SinkInputInfo> {
                 result.push(SinkInputInfo {
                     id,
                     sink: current_sink,
+                    owner_module: current_owner_module,
                     corked: current_corked,
                     text: current_text.to_lowercase(),
                 });
             }
             current_id = id_str.parse().ok();
             current_sink = None;
+            current_owner_module = None;
             current_corked = false;
             current_text.clear();
         } else if current_id.is_some() {
             if let Some(sink_str) = trimmed.strip_prefix("Sink:") {
                 current_sink = sink_str.trim().parse().ok();
+            } else if let Some(mod_str) = trimmed.strip_prefix("Owner Module:") {
+                current_owner_module = mod_str.trim().parse().ok();
             } else if trimmed.starts_with("Corked:") {
                 current_corked = trimmed.contains("yes");
             }
@@ -144,6 +152,7 @@ pub fn parse_sink_inputs(output: &str) -> Vec<SinkInputInfo> {
         result.push(SinkInputInfo {
             id,
             sink: current_sink,
+            owner_module: current_owner_module,
             corked: current_corked,
             text: current_text.to_lowercase(),
         });
@@ -175,6 +184,75 @@ pub fn is_virtual_sink_emitting_audio(
         .any(|input| !input.corked && !input.is_midikontrol_loopback() && input.sink == Some(sink_id))
 }
 
+fn loopback_matches_virtual_sink(args: &str, sink_name: &str) -> bool {
+    let needle = format!("{PROP_LOOPBACK_PREFIX}{sink_name}");
+    args.split_whitespace().any(|tok| tok == needle)
+}
+
+fn load_virtual_sink_loopbacks(vs: &VirtualSinkConfig, current_default: Option<&str>) {
+    let source_arg = format!("source={}.monitor", vs.name);
+    let escaped_label = escape_proplist_value(&vs.label);
+
+    if vs.is_dynamic() {
+        let props_arg = format!(
+            "sink_input_properties=application.name=\"MidiKontrol\" media.name=\"MidiKontrol: {escaped_label}\" {PROP_LOOPBACK_PREFIX}{} midikontrol.routing=dynamic",
+            vs.name
+        );
+        let mut args = vec![
+            "load-module".to_string(),
+            "module-loopback".to_string(),
+            source_arg,
+            "latency_msec=20".to_string(),
+            "source_dont_move=true".to_string(),
+            "sink_dont_move=false".to_string(),
+            props_arg,
+        ];
+        if let Some(def_sink) = current_default {
+            args.push(format!("sink={def_sink}"));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        pactl_run(&arg_refs);
+    } else {
+        for output_sink in &vs.outputs {
+            let sink_arg = format!("sink={output_sink}");
+            let escaped_out = escape_proplist_value(output_sink);
+            let props_arg = format!(
+                "sink_input_properties=application.name=\"MidiKontrol\" media.name=\"MidiKontrol: {escaped_label} -> {escaped_out}\" {PROP_LOOPBACK_PREFIX}{} midikontrol.routing=fixed",
+                vs.name
+            );
+            pactl_run(&[
+                "load-module",
+                "module-loopback",
+                &source_arg,
+                &sink_arg,
+                "latency_msec=20",
+                "source_dont_move=true",
+                "sink_dont_move=true",
+                &props_arg,
+            ]);
+        }
+    }
+}
+
+/// Update loopback routes for a single virtual sink without disturbing any other virtual sinks.
+pub fn update_virtual_sink_routing(vs: &VirtualSinkConfig, all_virtual_sinks: &[VirtualSinkConfig]) {
+    let modules = pactl_output(&["list", "short", "modules"])
+        .map(|out| parse_short_modules(&out))
+        .unwrap_or_default();
+
+    for module in &modules {
+        if module.name == "module-loopback" && loopback_matches_virtual_sink(&module.args, &vs.name) {
+            let id_str = module.id.to_string();
+            pactl_run(&["unload-module", &id_str]);
+        }
+    }
+
+    let configured_names: HashSet<&str> =
+        all_virtual_sinks.iter().map(|v| v.name.as_str()).collect();
+    let current_default = get_default_sink().filter(|s| !configured_names.contains(s.as_str()));
+    load_virtual_sink_loopbacks(vs, current_default.as_deref());
+}
+
 /// Synchronize PipeWire/PulseAudio virtual sinks and their loopback routes with `virtual_sinks`.
 ///
 /// - Existing virtual sinks that are still configured are kept alive so bound apps stay connected.
@@ -193,14 +271,14 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
         if module.name == "module-loopback" && module.args.contains(PROP_LOOPBACK_PREFIX) {
             let id_str = module.id.to_string();
             pactl_run(&["unload-module", &id_str]);
-        } else if module.name == "module-null-sink" {
-            if let Some(sink_name) = extract_arg_value(&module.args, "sink_name") {
-                if configured_names.contains(sink_name) {
-                    existing_null_sinks.insert(sink_name.to_string());
-                } else if module.args.contains(PROP_VIRTUAL_MARKER) {
-                    let id_str = module.id.to_string();
-                    pactl_run(&["unload-module", &id_str]);
-                }
+        } else if module.name == "module-null-sink"
+            && let Some(sink_name) = extract_arg_value(&module.args, "sink_name")
+        {
+            if configured_names.contains(sink_name) {
+                existing_null_sinks.insert(sink_name.to_string());
+            } else if module.args.contains(PROP_VIRTUAL_MARKER) {
+                let id_str = module.id.to_string();
+                pactl_run(&["unload-module", &id_str]);
             }
         }
     }
@@ -226,52 +304,15 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
             ]);
         }
 
-        let source_arg = format!("source={}.monitor", vs.name);
-        let escaped_label = escape_proplist_value(&vs.label);
-
-        if vs.is_dynamic() {
-            let props_arg = format!(
-                "sink_input_properties=application.name=\"MidiKontrol\" media.name=\"MidiKontrol: {escaped_label}\" {PROP_LOOPBACK_PREFIX}{} midikontrol.routing=dynamic",
-                vs.name
-            );
-            let mut args = vec![
-                "load-module".to_string(),
-                "module-loopback".to_string(),
-                source_arg,
-                "latency_msec=20".to_string(),
-                "source_dont_move=true".to_string(),
-                "sink_dont_move=false".to_string(),
-                props_arg,
-            ];
-            if let Some(ref def_sink) = current_default {
-                args.push(format!("sink={def_sink}"));
-            }
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            pactl_run(&arg_refs);
-        } else {
-            for output_sink in &vs.outputs {
-                let sink_arg = format!("sink={output_sink}");
-                let escaped_out = escape_proplist_value(output_sink);
-                let props_arg = format!(
-                    "sink_input_properties=application.name=\"MidiKontrol\" media.name=\"MidiKontrol: {escaped_label} -> {escaped_out}\" {PROP_LOOPBACK_PREFIX}{} midikontrol.routing=fixed",
-                    vs.name
-                );
-                pactl_run(&[
-                    "load-module",
-                    "module-loopback",
-                    &source_arg,
-                    &sink_arg,
-                    "latency_msec=20",
-                    "source_dont_move=true",
-                    "sink_dont_move=true",
-                    &props_arg,
-                ]);
-            }
-        }
+        load_virtual_sink_loopbacks(vs, current_default.as_deref());
     }
 }
 
-/// Move all dynamic MidiKontrol loopbacks to the current system default sink.
+/// Rebind all dynamic MidiKontrol loopbacks to the current system default sink.
+///
+/// Reloads only dynamic `module-loopback` instances whose `sink=` differs from `default_sink`
+/// (the underlying `module-null-sink` stays alive so playing apps remain seamlessly connected).
+/// This guarantees immediate live audio switching in PipeWire even while streams are active.
 pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig]) {
     let Some(default_sink) = get_default_sink() else {
         return;
@@ -280,14 +321,34 @@ pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig])
         return;
     }
 
-    let sink_ids = get_sink_id_map();
-    let default_sink_id = sink_ids.get(&default_sink).copied();
+    let modules = pactl_output(&["list", "short", "modules"])
+        .map(|out| parse_short_modules(&out))
+        .unwrap_or_default();
 
-    for input in get_sink_inputs() {
-        if input.is_dynamic_loopback() && input.sink != default_sink_id {
-            let id_str = input.id.to_string();
-            pactl_run(&["move-sink-input", &id_str, &default_sink]);
+    for vs in virtual_sinks.iter().filter(|v| v.is_dynamic()) {
+        let matching: Vec<&ModuleInfo> = modules
+            .iter()
+            .filter(|m| {
+                m.name == "module-loopback"
+                    && loopback_matches_virtual_sink(&m.args, &vs.name)
+                    && m.args.contains("midikontrol.routing=dynamic")
+            })
+            .collect();
+
+        let already_on_default = !matching.is_empty()
+            && matching
+                .iter()
+                .all(|m| extract_arg_value(&m.args, "sink") == Some(default_sink.as_str()));
+
+        if already_on_default {
+            continue;
         }
+
+        for m in matching {
+            let id_str = m.id.to_string();
+            pactl_run(&["unload-module", &id_str]);
+        }
+        load_virtual_sink_loopbacks(vs, Some(&default_sink));
     }
 }
 
@@ -350,44 +411,96 @@ pub fn toggle_device_mute(is_source: bool, target: &str) {
     pactl_run(&[cmd, target, "toggle"]);
 }
 
-/// Choose the next candidate hardware sink from `pactl list short sinks` output
-/// (excluding HDMI, `EasyEffects`, and all configured virtual sinks).
+fn sink_matches_target(sink_name: &str, target: &str) -> bool {
+    !sink_name.is_empty()
+        && !target.is_empty()
+        && (sink_name == target || sink_name.starts_with(target) || target.starts_with(sink_name))
+}
+
+/// Choose the next or previous candidate hardware sink from `pactl list short sinks` output,
+/// ordered by `configured_order` (MIDI knob / OSD order) with unconfigured hardware sinks appended.
 #[must_use]
-pub fn select_next_default_sink(
+pub fn select_default_sink(
     current_sink: &str,
     sinks_output: &str,
+    configured_order: &[String],
     excluded_sinks: &[String],
+    forward: bool,
 ) -> Option<String> {
-    let candidate_sinks: Vec<&str> = sinks_output
+    let available: Vec<&str> = sinks_output
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .filter(|name| {
             let lower = name.to_ascii_lowercase();
-            !lower.contains("hdmi")
-                && !lower.contains("easyeffects")
+            !lower.contains("easyeffects")
+                && lower != "stereo_to_5.1"
                 && !excluded_sinks.iter().any(|ex| ex == name)
         })
         .collect();
+
+    if available.is_empty() {
+        return None;
+    }
+
+    let mut candidate_sinks: Vec<&str> = Vec::with_capacity(available.len());
+    // 1. Add currently available sinks in configured knob/OSD order
+    for target in configured_order {
+        if let Some(&matched) = available
+            .iter()
+            .find(|&&name| sink_matches_target(name, target) && !candidate_sinks.contains(&name))
+        {
+            candidate_sinks.push(matched);
+        }
+    }
+    // 2. Append any remaining available hardware sinks (excluding HDMI if not explicitly configured)
+    for &name in &available {
+        if !candidate_sinks.contains(&name) && !name.to_ascii_lowercase().contains("hdmi") {
+            candidate_sinks.push(name);
+        }
+    }
 
     if candidate_sinks.is_empty() {
         return None;
     }
 
-    let current_idx = candidate_sinks
-        .iter()
-        .position(|&s| s == current_sink)
-        .unwrap_or(0);
-    let next_sink = candidate_sinks[(current_idx + 1) % candidate_sinks.len()];
-    Some(next_sink.to_string())
+    let len = candidate_sinks.len();
+    let next_idx = match candidate_sinks.iter().position(|&s| s == current_sink) {
+        Some(idx) => {
+            if forward {
+                (idx + 1) % len
+            } else {
+                (idx + len - 1) % len
+            }
+        }
+        None => {
+            if forward {
+                0
+            } else {
+                len - 1
+            }
+        }
+    };
+    Some(candidate_sinks[next_idx].to_string())
 }
 
-/// Cycle to the next default hardware audio sink and move dynamic virtual sink loopbacks to it.
-pub fn switch_next_default_sink(virtual_sinks: &[VirtualSinkConfig]) {
+/// Cycle to the next or previous default hardware audio sink in configured order
+/// and move dynamic virtual sink loopbacks to it.
+pub fn switch_default_sink(
+    virtual_sinks: &[VirtualSinkConfig],
+    configured_order: &[String],
+    forward: bool,
+) {
     let current_sink = get_default_sink().unwrap_or_default();
     let sinks_output = pactl_output(&["list", "short", "sinks"]).unwrap_or_default();
     let excluded: Vec<String> = virtual_sinks.iter().map(|vs| vs.name.clone()).collect();
 
-    if let Some(next_sink) = select_next_default_sink(&current_sink, &sinks_output, &excluded) {
+    if let Some(next_sink) = select_default_sink(
+        &current_sink,
+        &sinks_output,
+        configured_order,
+        &excluded,
+        forward,
+    ) {
         pactl_run(&["set-default-sink", &next_sink]);
         reroute_dynamic_loopbacks_to_default(virtual_sinks);
     }
@@ -479,23 +592,43 @@ Sink Input #101
     }
 
     #[test]
-    fn test_select_next_default_sink_excludes_virtual() {
+    fn test_select_default_sink_configured_order_and_direction() {
         let sinks = "\
 1\talsa_output.pci.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
-2\talsa_output.pci.hdmi-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+2\talsa_output.pci.hdmi-stereo-extra3\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
 3\teasyeffects_sink\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE
 4\tmk_musik\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE
 5\talsa_output.usb.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tIDLE
 ";
         let excluded = vec!["mk_musik".to_string()];
+        let order = vec![
+            "alsa_output.usb.analog-stereo".to_string(),
+            "alsa_output.pci.analog-stereo".to_string(),
+            "alsa_output.pci.hdmi-stereo".to_string(),
+        ];
 
+        // Forward in configured order (including prefix-matched HDMI)
         assert_eq!(
-            select_next_default_sink("alsa_output.pci.analog-stereo", sinks, &excluded),
-            Some("alsa_output.usb.analog-stereo".to_string())
+            select_default_sink("alsa_output.usb.analog-stereo", sinks, &order, &excluded, true),
+            Some("alsa_output.pci.analog-stereo".to_string())
         );
         assert_eq!(
-            select_next_default_sink("alsa_output.usb.analog-stereo", sinks, &excluded),
-            Some("alsa_output.pci.analog-stereo".to_string())
+            select_default_sink("alsa_output.pci.analog-stereo", sinks, &order, &excluded, true),
+            Some("alsa_output.pci.hdmi-stereo-extra3".to_string())
+        );
+        assert_eq!(
+            select_default_sink("alsa_output.pci.hdmi-stereo-extra3", sinks, &order, &excluded, true),
+            Some("alsa_output.usb.analog-stereo".to_string())
+        );
+
+        // Backward (Track <) wraps cleanly
+        assert_eq!(
+            select_default_sink("alsa_output.usb.analog-stereo", sinks, &order, &excluded, false),
+            Some("alsa_output.pci.hdmi-stereo-extra3".to_string())
+        );
+        assert_eq!(
+            select_default_sink("alsa_output.pci.analog-stereo", sinks, &order, &excluded, false),
+            Some("alsa_output.usb.analog-stereo".to_string())
         );
     }
 }

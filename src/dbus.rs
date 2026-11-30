@@ -53,7 +53,7 @@ impl DbusClient {
             MediaAction::Stop => "Stop",
             MediaAction::Previous => "Previous",
             MediaAction::Next => "Next",
-            MediaAction::DefaultSink | MediaAction::Unknown => return,
+            MediaAction::DefaultSink | MediaAction::DefaultSinkPrev | MediaAction::Unknown => return,
         };
 
         for player in self.list_mpris_players() {

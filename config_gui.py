@@ -21,7 +21,7 @@ MAPPING_TYPES = (
     "Media",
     "None",
 )
-MEDIA_TARGETS = ("play", "stop", "prev", "next", "defaultsink")
+MEDIA_TARGETS = ("play", "stop", "prev", "next", "defaultsink", "defaultsink_next", "defaultsink_prev")
 
 COLORS = {
     "unassigned": ("#424242", "white"),
@@ -259,6 +259,8 @@ class MidiConfigApp:
         subtitle = ""
         if is_virtual and mapping:
             subtitle = f"\n{self.virtual_sink_label(mapping.get('target', ''))[:12]}"
+        elif has_map and mapping and mapping.get("label"):
+            subtitle = f"\n{str(mapping.get('label', ''))[:12]}"
         elif has_map and mapping and mapping.get("type") == "Media":
             subtitle = f"\n{mapping.get('target', '')[:12]}"
 
@@ -509,7 +511,7 @@ class MidiConfigApp:
 
         win = tk.Toplevel(self.root)
         win.title(f"Konfig ID {midi_id}")
-        win.geometry("500x480")
+        win.geometry("500x540")
         win.transient(self.root)
 
         ttk.Label(
@@ -532,6 +534,11 @@ class MidiConfigApp:
         target_cb = ttk.Combobox(win, textvariable=target_var, width=48)
         target_cb.pack(padx=30, pady=5)
 
+        ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source):").pack(pady=(10, 2))
+        label_var = tk.StringVar(value=current.get("label", ""))
+        label_entry = ttk.Entry(win, textvariable=label_var, width=40)
+        label_entry.pack(padx=30, pady=4)
+
         ttk.Label(win, text="Blink-LED (optional, nur für VirtualSink):").pack(pady=(12, 0))
         blink_opts = ["Keine"] + [f"{name} (ID {led_id})" for led_id, name in LED_NAMES.items() if led_id != midi_id]
         blink_var = tk.StringVar()
@@ -545,6 +552,7 @@ class MidiConfigApp:
         def update_ui_elements(_event=None) -> None:
             mapping_type = type_var.get()
             blink_cb.config(state="readonly" if mapping_type == "VirtualSink" else "disabled")
+            label_entry.config(state="normal" if mapping_type in ("Sink", "Source") else "disabled")
             virtual_display_to_name.clear()
 
             if mapping_type in ("VirtualSink", "MuteVirtualSink"):
@@ -590,6 +598,9 @@ class MidiConfigApp:
                 raw_target = target_var.get().strip()
                 final_target = virtual_display_to_name.get(raw_target, raw_target)
                 new_map: dict = {"type": mapping_type, "target": final_target}
+                custom_label = label_var.get().strip()
+                if mapping_type in ("Sink", "Source") and custom_label:
+                    new_map["label"] = custom_label
                 sel_blink = blink_var.get()
                 if mapping_type == "VirtualSink" and sel_blink != "Keine":
                     new_map["blink_led"] = int(sel_blink.split("ID ")[1].replace(")", ""))

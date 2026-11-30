@@ -3,10 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
+CONFIG_DIR="${HOME}/.config/midicontrol"
 QS_CONFIG_DIR="${HOME}/.config/quickshell/midikontrol-osd"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 
-mkdir -p "${BIN_DIR}" "${QS_CONFIG_DIR}" "${SYSTEMD_USER_DIR}"
+mkdir -p "${BIN_DIR}" "${CONFIG_DIR}" "${QS_CONFIG_DIR}" "${SYSTEMD_USER_DIR}"
 
 cd "${SCRIPT_DIR}"
 
@@ -16,6 +17,9 @@ cargo build --release
 echo "📦 Installiere Binary nach ${BIN_DIR}/..."
 install -m 755 target/release/midikontrol-rust "${BIN_DIR}/midikontrol-rust"
 ln -sf "${BIN_DIR}/midikontrol-rust" "${BIN_DIR}/midicontrol-rust"
+
+echo "🎛️  Verlinke Config-GUI nach ${CONFIG_DIR}/config_gui.py..."
+ln -sf "${SCRIPT_DIR}/config_gui.py" "${CONFIG_DIR}/config_gui.py"
 
 echo "🖥️  Installiere Quickshell-OSD nach ${QS_CONFIG_DIR}/..."
 ln -sf "${SCRIPT_DIR}/quickshell/shell.qml" "${QS_CONFIG_DIR}/shell.qml"

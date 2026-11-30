@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
@@ -11,6 +11,7 @@ pub enum MediaAction {
     Previous,
     Next,
     DefaultSink,
+    DefaultSinkPrev,
     Unknown,
 }
 
@@ -22,13 +23,14 @@ impl MediaAction {
             "stop" => Self::Stop,
             "prev" | "previous" => Self::Previous,
             "next" => Self::Next,
-            "defaultsink" => Self::DefaultSink,
+            "defaultsink" | "defaultsink_next" => Self::DefaultSink,
+            "defaultsink_prev" => Self::DefaultSinkPrev,
             _ => Self::Unknown,
         }
     }
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct VirtualSinkConfig {
     /// PipeWire/PulseAudio sink name (e.g. `mk_musik`).
     pub name: String,
@@ -58,19 +60,23 @@ impl VirtualSinkConfig {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Mapping {
     Sink {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     VirtualSink {
         target: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         blink_led: Option<u8>,
     },
     Source {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     MuteSink {
         target: String,
@@ -97,7 +103,7 @@ impl Mapping {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Config {
     #[serde(default = "default_true")]
     pub enable_blinking: bool,
@@ -155,6 +161,39 @@ impl Config {
         Self::load_from_path(&path)
     }
 
+    pub fn save(&self) -> Result<(), Box<dyn Error>> {
+        let path = Self::find_config_path().ok_or(
+            "Konfigurationsdatei (config.json) konnte zum Speichern nicht gefunden werden.",
+        )?;
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        fs::write(&path, json)?;
+        Ok(())
+    }
+
+    pub fn set_virtual_sink_outputs(&mut self, sink_name: &str, outputs: Vec<String>) -> bool {
+        if let Some(vs) = self.virtual_sinks.iter_mut().find(|vs| vs.name == sink_name) {
+            vs.outputs = outputs;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Map a nanoKONTROL2 Solo (S) button (CC 32..=39) to the `VirtualSink` on the corresponding
+    /// channel fader (CC 0..=7), unless the S button has an explicit mapping of its own.
+    #[must_use]
+    pub fn virtual_sink_for_solo_cc(&self, cc: u8) -> Option<&str> {
+        if !(32..=39).contains(&cc) || self.mappings.contains_key(&cc) {
+            return None;
+        }
+        let fader_cc = cc - 32;
+        match self.mappings.get(&fader_cc) {
+            Some(Mapping::VirtualSink { target, .. }) => Some(target.as_str()),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn is_static_led(&self, led_id: u8) -> bool {
         self.static_leds.contains(&led_id)
@@ -170,6 +209,21 @@ impl Config {
     #[must_use]
     pub fn has_auto_route_apps(&self) -> bool {
         self.virtual_sinks.iter().any(|vs| !vs.apps.is_empty())
+    }
+
+    /// Return configured hardware `Sink` targets sorted by their MIDI CC ID (matching knob & OSD order).
+    #[must_use]
+    pub fn configured_hardware_sinks_ordered(&self) -> Vec<String> {
+        let mut entries: Vec<(u8, &str)> = self
+            .mappings
+            .iter()
+            .filter_map(|(&cc, m)| match m {
+                Mapping::Sink { target, .. } => Some((cc, target.as_str())),
+                _ => None,
+            })
+            .collect();
+        entries.sort_by_key(|(cc, _)| *cc);
+        entries.into_iter().map(|(_, t)| t.to_string()).collect()
     }
 
     #[must_use]
@@ -269,7 +323,16 @@ mod tests {
     #[test]
     fn test_load_repo_config_json() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.json");
-        let cfg = Config::load_from_path(&path).expect("Repository config.json should deserialize");
+        let mut cfg = Config::load_from_path(&path).expect("Repository config.json should deserialize");
         assert!(!cfg.mappings.is_empty());
+        assert_eq!(cfg.virtual_sink_for_solo_cc(34), Some("mk_media"));
+        assert_eq!(cfg.virtual_sink_for_solo_cc(38), Some("mk_musik"));
+        assert_eq!(cfg.virtual_sink_for_solo_cc(39), Some("mk_browser"));
+        assert_eq!(cfg.virtual_sink_for_solo_cc(32), None); // Ch 1 is Source, not VirtualSink
+        assert!(cfg.set_virtual_sink_outputs("mk_musik", vec!["alsa_output.test".to_string()]));
+        assert_eq!(
+            cfg.virtual_sinks.iter().find(|v| v.name == "mk_musik").unwrap().outputs,
+            vec!["alsa_output.test".to_string()]
+        );
     }
 }

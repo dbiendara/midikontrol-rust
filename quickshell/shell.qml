@@ -51,6 +51,7 @@ ShellRoot {
     property string activeKind: "sink"
     property string activeTarget: ""
     property string activeLabel: ""
+    property string activeRouteTarget: ""
     property int activePercent: -1
     property bool _triggerInitialized: false
     property double _lastTriggerTs: 0
@@ -59,14 +60,20 @@ ShellRoot {
     // Live audio peak levels and playing flags per sink node.id (populated only while OSD is visible)
     property var sinkPeaks: ({})
     property var sinkPlaying: ({})
+    // Fallback volume/mute state for virtual sources (e.g. easyeffects_source, Audio/Source/Virtual)
+    // where Quickshell's PwNode.audio is null
+    property var sourceStates: ({})
 
     // Ordered lists from ~/.config/midicontrol/config.json
     // - configuredHardwareOrder: upper knobs (type === "Sink", sorted by MIDI CC ID)
-    // - configuredVirtualOrder: lower faders (type === "VirtualSink", sorted by MIDI CC ID)
+    // - configuredFaderOrder: lower faders (type === "VirtualSink" or "Source", sorted by MIDI CC ID)
+    // - configuredSourceTargets: configured audio sources (type === "Source")
     // - virtualSinkMeta: map of sink_name -> { label, outputs }
     property var configuredHardwareOrder: []
-    property var configuredVirtualOrder: []
+    property var configuredFaderOrder: []
+    property var configuredSourceTargets: []
     property var virtualSinkMeta: ({})
+    property var customLabels: ({})
     property int configRevision: 0
 
     readonly property string triggerFilePath: {
@@ -120,6 +127,17 @@ ShellRoot {
         root.sinkPlaying = next;
     }
 
+    function updateSourceState(name, volumeOpt, mutedOpt) {
+        if (!name) return;
+        const prev = root.sourceStates[name] || { volume: 0.0, muted: false };
+        const nextVol = (volumeOpt !== undefined && volumeOpt !== null) ? volumeOpt : prev.volume;
+        const nextMuted = (mutedOpt !== undefined && mutedOpt !== null) ? mutedOpt : prev.muted;
+        if (prev.volume === nextVol && prev.muted === nextMuted && root.sourceStates[name]) return;
+        const next = Object.assign({}, root.sourceStates);
+        next[name] = { volume: nextVol, muted: nextMuted };
+        root.sourceStates = next;
+    }
+
     function parseMidiConfig(raw) {
         if (!raw || raw.trim().length === 0) return;
         try {
@@ -139,41 +157,54 @@ ShellRoot {
             }
 
             const hwEntries = [];
-            const virtEntries = [];
+            const faderEntries = [];
+            const sourceTargets = [];
+            const labelsMap = {};
             if (cfg.mappings) {
                 const keys = Object.keys(cfg.mappings);
                 for (let i = 0; i < keys.length; i++) {
                     const cc = parseInt(keys[i], 10);
                     const mapping = cfg.mappings[keys[i]];
                     if (!mapping || !mapping.target) continue;
-                    const entry = { cc: isNaN(cc) ? 9999 : cc, target: String(mapping.target) };
+                    const targetStr = String(mapping.target);
+                    const entry = { cc: isNaN(cc) ? 9999 : cc, target: targetStr };
+                    if (mapping.label && String(mapping.label).trim().length > 0) {
+                        labelsMap[targetStr] = String(mapping.label).trim();
+                    }
                     if (mapping.type === "Sink") {
                         hwEntries.push(entry);
                     } else if (mapping.type === "VirtualSink") {
-                        virtEntries.push(entry);
+                        faderEntries.push(entry);
+                    } else if (mapping.type === "Source") {
+                        faderEntries.push(entry);
+                        if (sourceTargets.indexOf(targetStr) === -1) {
+                            sourceTargets.push(targetStr);
+                        }
                     }
                 }
             }
 
             hwEntries.sort(function(a, b) { return a.cc - b.cc; });
-            virtEntries.sort(function(a, b) { return a.cc - b.cc; });
+            faderEntries.sort(function(a, b) { return a.cc - b.cc; });
 
             const hwOrdered = [];
             for (let j = 0; j < hwEntries.length; j++) hwOrdered.push(hwEntries[j].target);
 
-            const virtOrdered = [];
-            for (let j = 0; j < virtEntries.length; j++) virtOrdered.push(virtEntries[j].target);
+            const faderOrdered = [];
+            for (let j = 0; j < faderEntries.length; j++) faderOrdered.push(faderEntries[j].target);
             // Append any configured virtual sinks not yet mapped to a fader
             for (let j = 0; j < vList.length; j++) {
                 const name = vList[j] && vList[j].name ? String(vList[j].name) : "";
-                if (name.length > 0 && virtOrdered.indexOf(name) === -1) {
-                    virtOrdered.push(name);
+                if (name.length > 0 && faderOrdered.indexOf(name) === -1) {
+                    faderOrdered.push(name);
                 }
             }
 
             root.virtualSinkMeta = vMeta;
+            root.customLabels = labelsMap;
             root.configuredHardwareOrder = hwOrdered;
-            root.configuredVirtualOrder = virtOrdered;
+            root.configuredFaderOrder = faderOrdered;
+            root.configuredSourceTargets = sourceTargets;
             root.configRevision += 1;
         } catch (e) {
             console.warn("midikontrol-osd: failed to parse config.json:", e);
@@ -183,22 +214,64 @@ ShellRoot {
     function isVirtualSinkName(nodeName) {
         if (!nodeName) return false;
         if (root.virtualSinkMeta && root.virtualSinkMeta[nodeName]) return true;
-        return root.configuredVirtualOrder.indexOf(nodeName) !== -1;
+        return root.configuredFaderOrder.indexOf(nodeName) !== -1
+            && root.configuredSourceTargets.indexOf(nodeName) === -1;
+    }
+
+    function isConfiguredSourceName(nodeName) {
+        if (!nodeName) return false;
+        for (let i = 0; i < root.configuredSourceTargets.length; i++) {
+            if (root.matchesSinkTarget(nodeName, root.configuredSourceTargets[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function customLabelForNodeName(nodeName) {
+        if (!nodeName || !root.customLabels) return "";
+        if (root.customLabels[nodeName]) return root.customLabels[nodeName];
+        const keys = Object.keys(root.customLabels);
+        for (let i = 0; i < keys.length; i++) {
+            if (root.matchesSinkTarget(nodeName, keys[i])) {
+                return root.customLabels[keys[i]];
+            }
+        }
+        return "";
     }
 
     function sinkDisplayName(node, fallback) {
+        const _rev = root.configRevision;
         if (!node) return fallback || "";
-        const meta = root.virtualSinkMeta[node.name || ""];
+        const name = node.name || "";
+        const custom = root.customLabelForNodeName(name);
+        if (custom.length > 0) return custom;
+        if (!node.isSink && name.toLowerCase().indexOf("easyeffects") !== -1) {
+            return "Mikrofon";
+        }
+        const meta = root.virtualSinkMeta[name];
         if (meta && meta.label && meta.label.length > 0) return meta.label;
         if (node.description && node.description.length > 0) return node.description;
         if (node.nickname && node.nickname.length > 0) return node.nickname;
-        return node.name || (fallback || "");
+        return name || (fallback || "");
+    }
+
+    function hardwareSinkLabelByName(targetName) {
+        if (!targetName || targetName.length === 0) return "Standard (STD)";
+        for (let i = 0; i < root.hardwareSinks.length; i++) {
+            const node = root.hardwareSinks[i];
+            if (node && root.matchesSinkTarget(node.name, targetName)) {
+                return root.sinkDisplayName(node, targetName);
+            }
+        }
+        return targetName;
     }
 
     function virtualSinkRouteTag(nodeName) {
+        const _rev = root.configRevision;
         const meta = root.virtualSinkMeta[nodeName || ""];
         if (!meta || !meta.outputs || meta.outputs.length === 0) return "→ STD";
-        if (meta.outputs.length === 1) return "→ BUS";
+        if (meta.outputs.length === 1) return "→ " + root.hardwareSinkLabelByName(meta.outputs[0]);
         return "→ " + meta.outputs.length + "× BUS";
     }
 
@@ -282,29 +355,61 @@ ShellRoot {
         return result;
     }
 
-    // Bottom row: Virtual mixer sinks (nanoKONTROL2 lower faders)
-    readonly property var virtualSinks: {
+    // Bottom row: Configured Sources (e.g. Mikrofon) + Virtual mixer sinks (nanoKONTROL2 lower faders)
+    readonly property var faderNodes: {
         const _rev = root.configRevision;
         const result = [];
         const allNodes = Pipewire.nodes.values;
         for (let i = 0; i < allNodes.length; i++) {
             const node = allNodes[i];
-            if (!node || !node.isSink || node.isStream || !node.audio) {
+            if (!node || node.isStream) {
                 continue;
             }
-            if (!root.isVirtualSinkName(node.name || "")) {
-                continue;
+            const name = node.name || "";
+            if (node.isSink && node.audio && root.isVirtualSinkName(name)) {
+                result.push(node);
+            } else if (!node.isSink && root.isConfiguredSourceName(name)) {
+                // Include even if node.audio is null (PipeWire Audio/Source/Virtual like easyeffects_source)
+                result.push(node);
             }
-            result.push(node);
         }
         result.sort(function(a, b) {
-            return root.orderIndexIn(a, root.configuredVirtualOrder) - root.orderIndexIn(b, root.configuredVirtualOrder);
+            return root.orderIndexIn(a, root.configuredFaderOrder) - root.orderIndexIn(b, root.configuredFaderOrder);
         });
         return result;
     }
 
+    readonly property var fallbackSourceNames: {
+        const result = [];
+        for (let i = 0; i < root.faderNodes.length; i++) {
+            const node = root.faderNodes[i];
+            if (node && !node.isSink && !node.audio && node.name) {
+                result.push(node.name);
+            }
+        }
+        return result;
+    }
+
+    readonly property bool activeSourceInFaders: {
+        if (root.activeKind !== "source" || !root.activeTarget) return false;
+        for (let i = 0; i < root.faderNodes.length; i++) {
+            const node = root.faderNodes[i];
+            if (node && !node.isSink && root.matchesSinkTarget(node.name, root.activeTarget)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     readonly property var allTrackedSinks: {
-        return root.hardwareSinks.concat(root.virtualSinks);
+        const combined = root.hardwareSinks.concat(root.faderNodes);
+        const withAudio = [];
+        for (let i = 0; i < combined.length; i++) {
+            if (combined[i] && combined[i].audio) {
+                withAudio.push(combined[i]);
+            }
+        }
+        return withAudio;
     }
 
     // Keep PipeWire node audio properties (volume, muted) actively tracked for both rows
@@ -336,6 +441,8 @@ ShellRoot {
             id: monitorHolder
             required property var modelData
             readonly property int nodeId: modelData ? modelData.id : -1
+            property real targetPeak: 0.0
+            property real smoothedPeak: 0.0
 
             property PwNodePeakMonitor monitor: PwNodePeakMonitor {
                 node: monitorHolder.modelData
@@ -343,7 +450,11 @@ ShellRoot {
                 onPeakChanged: {
                     const p = isNaN(peak) ? 0.0 : peak;
                     const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
-                    root.setSinkPeak(monitorHolder.nodeId, visual);
+                    monitorHolder.targetPeak = visual;
+                    if (visual > monitorHolder.smoothedPeak) {
+                        monitorHolder.smoothedPeak = monitorHolder.smoothedPeak + (visual - monitorHolder.smoothedPeak) * 0.45;
+                        root.setSinkPeak(monitorHolder.nodeId, monitorHolder.smoothedPeak);
+                    }
                     if (p > 0.0015) {
                         root.setSinkPlaying(monitorHolder.nodeId, true);
                         holdTimer.restart();
@@ -351,12 +462,35 @@ ShellRoot {
                 }
             }
 
+            // Smooth VU ballistics: relaxed decay at ~30fps while OSD is visible
+            property Timer decayTimer: Timer {
+                interval: 33
+                repeat: true
+                running: root.osdVisible && (monitorHolder.smoothedPeak > 0.003 || monitorHolder.targetPeak > 0.003)
+                onTriggered: {
+                    const cur = monitorHolder.smoothedPeak;
+                    const tgt = monitorHolder.targetPeak;
+                    let next = cur;
+                    if (tgt > cur) {
+                        next = cur + (tgt - cur) * 0.35;
+                    } else {
+                        // Gentle falloff (~0.7s from full scale to zero)
+                        next = Math.max(tgt, cur * 0.88 - 0.004);
+                    }
+                    if (next < 0.003 && tgt < 0.003) {
+                        next = 0.0;
+                    }
+                    monitorHolder.smoothedPeak = next;
+                    root.setSinkPeak(monitorHolder.nodeId, next);
+                }
+            }
+
             property Timer holdTimer: Timer {
-                interval: 450
+                interval: 700
                 repeat: false
                 onTriggered: {
+                    monitorHolder.targetPeak = 0.0;
                     root.setSinkPlaying(monitorHolder.nodeId, false);
-                    root.setSinkPeak(monitorHolder.nodeId, 0.0);
                 }
             }
 
@@ -365,6 +499,8 @@ ShellRoot {
                 function onOsdVisibleChanged() {
                     if (!root.osdVisible) {
                         holdTimer.stop();
+                        monitorHolder.targetPeak = 0.0;
+                        monitorHolder.smoothedPeak = 0.0;
                         root.setSinkPlaying(monitorHolder.nodeId, false);
                         root.setSinkPeak(monitorHolder.nodeId, 0.0);
                     }
@@ -373,19 +509,65 @@ ShellRoot {
         }
     }
 
+    // Poll volume/mute via pactl for virtual sources without PwNode.audio (e.g. easyeffects_source)
+    Variants {
+        model: root.fallbackSourceNames
+
+        QtObject {
+            id: srcPoller
+            required property string modelData
+            readonly property string sourceName: modelData
+
+            property Process proc: Process {
+                command: ["sh", "-c", "pactl get-source-volume \"$1\" && pactl get-source-mute \"$1\"", "_", srcPoller.sourceName]
+                running: false
+                stdout: StdioCollector {
+                    onStreamFinished: {
+                        const txt = text || "";
+                        const volMatch = txt.match(/(\d+)%/);
+                        const vol = volMatch ? (parseInt(volMatch[1], 10) / 100.0) : null;
+                        const mutedMatch = /(?:Mute|Stumm):\s*(yes|ja|no|nein)/i.exec(txt);
+                        const muted = mutedMatch ? /^(yes|ja)$/i.test(mutedMatch[1]) : null;
+                        root.updateSourceState(srcPoller.sourceName, vol, muted);
+                    }
+                }
+            }
+
+            property Connections osdConn: Connections {
+                target: root
+                function onOsdVisibleChanged() {
+                    if (root.osdVisible && !srcPoller.proc.running) {
+                        srcPoller.proc.running = true;
+                    }
+                }
+            }
+
+            Component.onCompleted: {
+                proc.running = true;
+            }
+        }
+    }
+
     Timer {
         id: hideTimer
-        interval: 2200
+        interval: 3200
         repeat: false
         onTriggered: root.osdVisible = false
     }
 
-    function triggerOsd(kind, target, label, percent) {
+    function triggerOsd(kind, target, label, percent, routeTarget, timeoutMs) {
+        if (kind === "routing_cancel") {
+            hideTimer.stop();
+            root.osdVisible = false;
+            return;
+        }
         root.activeKind = kind || "sink";
         root.activeTarget = target || "";
         root.activeLabel = label || "";
+        root.activeRouteTarget = routeTarget || "";
         root.activePercent = (percent !== undefined && percent !== null) ? percent : -1;
         root.osdVisible = true;
+        hideTimer.interval = (timeoutMs && timeoutMs > 0) ? timeoutMs : 3200;
         hideTimer.restart();
     }
 
@@ -412,12 +594,20 @@ ShellRoot {
                 }
                 if (ts !== 0 && ts === root._lastTriggerTs) return;
                 root._lastTriggerTs = ts;
-                root.triggerOsd(
-                    payload.kind || "sink",
-                    payload.target || "",
-                    payload.label || "",
-                    payload.percent !== undefined ? payload.percent : -1
-                );
+                const kind = payload.kind || "sink";
+                const target = payload.target || "";
+                const label = payload.label || "";
+                const percent = payload.percent !== undefined ? payload.percent : -1;
+                const routeTarget = payload.route_target || "";
+                const timeoutMs = payload.timeout_ms || 0;
+                if (kind === "source" && target.length > 0) {
+                    const volOpt = percent >= 0 ? (percent / 100.0) : null;
+                    const mutedOpt = (payload.muted !== undefined && payload.muted !== null) ? !!payload.muted : null;
+                    if (volOpt !== null || mutedOpt !== null) {
+                        root.updateSourceState(target, volOpt, mutedOpt);
+                    }
+                }
+                root.triggerOsd(kind, target, label, percent, routeTarget, timeoutMs);
             } catch (e) {
                 // Ignore partial writes while file is being rewritten
             }
@@ -523,15 +713,17 @@ ShellRoot {
                         anchors.centerIn: parent
                         spacing: 10
 
-                        // Compact header banner shown when switching the default output sink
+                        // Compact header banner shown for default-sink switch or live S-button routing
                         Rectangle {
                             visible: root.activeKind === "defaultsink"
+                                || root.activeKind === "routing_pick"
+                                || root.activeKind === "routing_applied"
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 28
+                            Layout.preferredHeight: 30
                             radius: 9
-                            color: root.withAlpha(root.accentColor, 0.14)
+                            color: root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.22 : 0.14)
                             border.width: 1
-                            border.color: root.withAlpha(root.accentColor, 0.45)
+                            border.color: root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.75 : 0.45)
 
                             RowLayout {
                                 anchors.fill: parent
@@ -540,18 +732,32 @@ ShellRoot {
                                 spacing: 8
 
                                 Text {
-                                    text: "★ Standard-Ausgang:"
+                                    text: {
+                                        if (root.activeKind === "routing_pick") {
+                                            return "🔀 Ausgang für „" + root.activeLabel + "“:";
+                                        }
+                                        if (root.activeKind === "routing_applied") {
+                                            return "✓ " + root.activeLabel + " →";
+                                        }
+                                        return "★ Standard-Ausgang:";
+                                    }
                                     font.pixelSize: 11
                                     font.weight: Font.DemiBold
                                     color: root.accentColor
                                 }
 
                                 Text {
-                                    readonly property string currentDefaultName: {
+                                    readonly property string bannerValue: {
+                                        if (root.activeKind === "routing_pick") {
+                                            return "Drehknopf drehen (5s) · S halten = STD";
+                                        }
+                                        if (root.activeKind === "routing_applied") {
+                                            return root.hardwareSinkLabelByName(root.activeRouteTarget);
+                                        }
                                         if (root.activeLabel && root.activeLabel.length > 0) return root.activeLabel;
                                         return root.sinkDisplayName(Pipewire.defaultAudioSink, "");
                                     }
-                                    text: currentDefaultName
+                                    text: bannerValue
                                     font.pixelSize: 12
                                     font.weight: Font.Bold
                                     color: root.textColor
@@ -580,12 +786,25 @@ ShellRoot {
                                     readonly property bool isDefault: Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
                                     readonly property bool isHighlighted: {
                                         if (root.activeKind === "defaultsink") return isDefault;
+                                        if (root.activeKind === "routing_pick") return true;
+                                        if (root.activeKind === "routing_applied") {
+                                            if (root.activeRouteTarget.length > 0) {
+                                                return root.matchesSinkTarget(node.name, root.activeRouteTarget);
+                                            }
+                                            return isDefault;
+                                        }
                                         if (root.activeKind !== "sink" || !root.activeTarget) return false;
                                         return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
-                                    readonly property bool isMuted: node.audio ? node.audio.muted : false
-                                    readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? Math.max(0, Math.min(1.0, node.audio.volume)) : 0
-                                    readonly property int volPercent: Math.round((node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0) * 100)
+                                    readonly property var fallbackState: root.sourceStates[node.name || ""] || null
+                                    readonly property bool isMuted: node.audio
+                                        ? node.audio.muted
+                                        : (fallbackState ? !!fallbackState.muted : false)
+                                    readonly property real rawVol: node.audio && !isNaN(node.audio.volume)
+                                        ? node.audio.volume
+                                        : (fallbackState && !isNaN(fallbackState.volume) ? fallbackState.volume : 0)
+                                    readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
+                                    readonly property int volPercent: Math.round(rawVol * 100)
                                     readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
                                     readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
                                     readonly property string displayName: root.sinkDisplayName(node, "Ausgang")
@@ -803,41 +1022,57 @@ ShellRoot {
                             }
                         }
 
-                        // Subtle separator between Knobs (Outputs) and Faders (Virtual Channels)
+                        // Subtle separator between Knobs (Outputs) and Faders (Sources & Virtual Channels)
                         Rectangle {
-                            visible: root.hardwareSinks.length > 0 && root.virtualSinks.length > 0
+                            visible: root.hardwareSinks.length > 0 && root.faderNodes.length > 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
                             color: Qt.rgba(1.0, 1.0, 1.0, 0.08)
                         }
 
                         // ============================================================
-                        // BOTTOM ROW: Virtual Sinks as Vertical Faders (nanoKONTROL2 Faders)
+                        // BOTTOM ROW: Sources & Virtual Sinks as Vertical Faders (nanoKONTROL2 Faders)
                         // ============================================================
                         RowLayout {
                             id: fadersRow
-                            visible: root.virtualSinks.length > 0
+                            visible: root.faderNodes.length > 0
                             Layout.alignment: Qt.AlignHCenter
                             spacing: 10
 
                             Repeater {
-                                model: root.virtualSinks
+                                model: root.faderNodes
 
                                 Rectangle {
                                     id: faderCol
                                     required property var modelData
                                     readonly property var node: modelData
+                                    readonly property bool isSource: !node.isSink
                                     readonly property bool isHighlighted: {
-                                        if (root.activeKind !== "virtual_sink" || !root.activeTarget) return false;
+                                        if (!root.activeTarget) return false;
+                                        if (isSource) {
+                                            if (root.activeKind !== "source") return false;
+                                        } else {
+                                            if (root.activeKind !== "virtual_sink"
+                                                && root.activeKind !== "routing_pick"
+                                                && root.activeKind !== "routing_applied") {
+                                                return false;
+                                            }
+                                        }
                                         return root.matchesSinkTarget(node.name, root.activeTarget);
                                     }
-                                    readonly property bool isMuted: node.audio ? node.audio.muted : false
-                                    readonly property real volRatio: node.audio && !isNaN(node.audio.volume) ? Math.max(0, Math.min(1.0, node.audio.volume)) : 0
-                                    readonly property int volPercent: Math.round((node.audio && !isNaN(node.audio.volume) ? node.audio.volume : 0) * 100)
+                                    readonly property var fallbackState: root.sourceStates[node.name || ""] || null
+                                    readonly property bool isMuted: node.audio
+                                        ? node.audio.muted
+                                        : (fallbackState ? !!fallbackState.muted : false)
+                                    readonly property real rawVol: node.audio && !isNaN(node.audio.volume)
+                                        ? node.audio.volume
+                                        : (fallbackState && !isNaN(fallbackState.volume) ? fallbackState.volume : 0)
+                                    readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
+                                    readonly property int volPercent: Math.round(rawVol * 100)
                                     readonly property real livePeak: root.sinkPeaks[node.id] || 0.0
                                     readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
-                                    readonly property string displayName: root.sinkDisplayName(node, "Kanal")
-                                    readonly property string routeTag: root.virtualSinkRouteTag(node.name)
+                                    readonly property string displayName: root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
+                                    readonly property string routeTag: isSource ? "🎙️ INPUT" : root.virtualSinkRouteTag(node.name)
 
                                     Layout.preferredWidth: 112
                                     Layout.preferredHeight: 214
@@ -1034,8 +1269,8 @@ ShellRoot {
 
                                                     Behavior on height {
                                                         NumberAnimation {
-                                                            duration: 45
-                                                            easing.type: Easing.OutQuad
+                                                            duration: 85
+                                                            easing.type: Easing.OutCubic
                                                         }
                                                     }
                                                 }
@@ -1073,9 +1308,9 @@ ShellRoot {
                             }
                         }
 
-                        // Compact horizontal strip below if a microphone (source) volume was changed
+                        // Fallback horizontal strip only if an unmapped source volume was triggered
                         Rectangle {
-                            visible: root.activeKind === "source" && root.activeLabel.length > 0 && root.activePercent >= 0
+                            visible: root.activeKind === "source" && !root.activeSourceInFaders && root.activeLabel.length > 0 && root.activePercent >= 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: 34
                             radius: 10
