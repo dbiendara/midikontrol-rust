@@ -12,6 +12,7 @@ pub enum MediaAction {
     Next,
     DefaultSink,
     DefaultSinkPrev,
+    ResetVirtualSinks,
     Unknown,
 }
 
@@ -25,6 +26,7 @@ impl MediaAction {
             "next" => Self::Next,
             "defaultsink" | "defaultsink_next" => Self::DefaultSink,
             "defaultsink_prev" => Self::DefaultSinkPrev,
+            "reset_virtual_sinks" => Self::ResetVirtualSinks,
             _ => Self::Unknown,
         }
     }
@@ -178,6 +180,17 @@ impl Config {
         } else {
             false
         }
+    }
+
+    pub fn reset_all_virtual_sink_outputs(&mut self) -> bool {
+        let mut changed = false;
+        for vs in &mut self.virtual_sinks {
+            if !vs.outputs.is_empty() {
+                vs.outputs.clear();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Map a nanoKONTROL2 Solo (S) button (CC 32..=39) to the `VirtualSink` on the corresponding

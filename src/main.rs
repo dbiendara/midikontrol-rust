@@ -286,6 +286,23 @@ fn apply_virtual_sink_routing(
     let _ = sync_tx.send(());
 }
 
+fn reset_all_virtual_sinks_to_default(config: &SharedConfig, sync_tx: &Sender<()>) {
+    let all_vs = {
+        let Ok(mut guard) = config.write() else {
+            return;
+        };
+        let changed = guard.reset_all_virtual_sink_outputs();
+        if changed && let Err(err) = guard.save() {
+            eprintln!("Fehler beim Speichern von config.json: {err}");
+        }
+        guard.virtual_sinks.clone()
+    };
+
+    audio::sync_virtual_sinks(&all_vs);
+    osd::trigger_routing_applied("", "Alle Kanäle", None);
+    let _ = sync_tx.send(());
+}
+
 fn spawn_routing_blink(
     conn: SharedMidiOut,
     routing: SharedRouting,
@@ -601,6 +618,13 @@ fn handle_midi_cc(
                             );
                         }
                         osd::trigger_default_sink();
+                    }
+                    MediaAction::ResetVirtualSinks => {
+                        let cfg_clone = Arc::clone(config);
+                        let sync_clone = sync_tx.clone();
+                        thread::spawn(move || {
+                            reset_all_virtual_sinks_to_default(&cfg_clone, &sync_clone);
+                        });
                     }
                     _ => dbus_client.send_mpris_action(action),
                 }

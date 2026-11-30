@@ -21,7 +21,16 @@ MAPPING_TYPES = (
     "Media",
     "None",
 )
-MEDIA_TARGETS = ("play", "stop", "prev", "next", "defaultsink", "defaultsink_next", "defaultsink_prev")
+MEDIA_TARGETS = (
+    "play",
+    "stop",
+    "prev",
+    "next",
+    "defaultsink",
+    "defaultsink_next",
+    "defaultsink_prev",
+    "reset_virtual_sinks",
+)
 
 COLORS = {
     "unassigned": ("#424242", "white"),
