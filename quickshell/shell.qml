@@ -51,7 +51,7 @@ ShellRoot {
     property string activeKind: "sink"
     property string activeTarget: ""
     property string activeLabel: ""
-    property string activeRouteTarget: ""
+    property var activeRouteTargets: []
     property int activePercent: -1
     property bool _triggerInitialized: false
     property double _lastTriggerTs: 0
@@ -151,6 +151,7 @@ ShellRoot {
                 if (vs && vs.name) {
                     vMeta[String(vs.name)] = {
                         label: vs.label ? String(vs.label) : String(vs.name),
+                        channels: vs.channels ? String(vs.channels) : "stereo",
                         outputs: Array.isArray(vs.outputs) ? vs.outputs : []
                     };
                 }
@@ -267,12 +268,39 @@ ShellRoot {
         return targetName;
     }
 
+    function formatRouteTargets(targets) {
+        if (!targets || targets.length === 0) return "Standard (STD)";
+        const names = [];
+        for (let i = 0; i < targets.length; i++) {
+            names.push(root.hardwareSinkLabelByName(targets[i]));
+        }
+        return names.join(" + ");
+    }
+
+    function nodeInTargetList(nodeName, targets) {
+        if (!nodeName || !targets || targets.length === 0) return false;
+        for (let i = 0; i < targets.length; i++) {
+            if (root.matchesSinkTarget(nodeName, targets[i])) return true;
+        }
+        return false;
+    }
+
     function virtualSinkRouteTag(nodeName) {
         const _rev = root.configRevision;
         const meta = root.virtualSinkMeta[nodeName || ""];
         if (!meta || !meta.outputs || meta.outputs.length === 0) return "→ STD";
         if (meta.outputs.length === 1) return "→ " + root.hardwareSinkLabelByName(meta.outputs[0]);
+        if (meta.outputs.length === 2) {
+            return "→ " + root.hardwareSinkLabelByName(meta.outputs[0])
+                + " + " + root.hardwareSinkLabelByName(meta.outputs[1]);
+        }
         return "→ " + meta.outputs.length + "× BUS";
+    }
+
+    function isSurroundVirtualSink(nodeName) {
+        const _rev = root.configRevision;
+        const meta = root.virtualSinkMeta[nodeName || ""];
+        return !!(meta && meta.channels === "5.1");
     }
 
     function matchesSinkTarget(nodeName, target) {
@@ -555,7 +583,7 @@ ShellRoot {
         onTriggered: root.osdVisible = false
     }
 
-    function triggerOsd(kind, target, label, percent, routeTarget, timeoutMs) {
+    function triggerOsd(kind, target, label, percent, routeTargets, timeoutMs) {
         if (kind === "routing_cancel") {
             hideTimer.stop();
             root.osdVisible = false;
@@ -564,7 +592,7 @@ ShellRoot {
         root.activeKind = kind || "sink";
         root.activeTarget = target || "";
         root.activeLabel = label || "";
-        root.activeRouteTarget = routeTarget || "";
+        root.activeRouteTargets = Array.isArray(routeTargets) ? routeTargets : [];
         root.activePercent = (percent !== undefined && percent !== null) ? percent : -1;
         root.osdVisible = true;
         hideTimer.interval = (timeoutMs && timeoutMs > 0) ? timeoutMs : 3200;
@@ -598,7 +626,7 @@ ShellRoot {
                 const target = payload.target || "";
                 const label = payload.label || "";
                 const percent = payload.percent !== undefined ? payload.percent : -1;
-                const routeTarget = payload.route_target || "";
+                const routeTargets = Array.isArray(payload.route_targets) ? payload.route_targets : [];
                 const timeoutMs = payload.timeout_ms || 0;
                 if (kind === "source" && target.length > 0) {
                     const volOpt = percent >= 0 ? (percent / 100.0) : null;
@@ -607,7 +635,7 @@ ShellRoot {
                         root.updateSourceState(target, volOpt, mutedOpt);
                     }
                 }
-                root.triggerOsd(kind, target, label, percent, routeTarget, timeoutMs);
+                root.triggerOsd(kind, target, label, percent, routeTargets, timeoutMs);
             } catch (e) {
                 // Ignore partial writes while file is being rewritten
             }
@@ -749,10 +777,10 @@ ShellRoot {
                                 Text {
                                     readonly property string bannerValue: {
                                         if (root.activeKind === "routing_pick") {
-                                            return "Drehknopf drehen (5s) · S halten = STD";
+                                            return root.formatRouteTargets(root.activeRouteTargets) + "  ·  Knob = An/Aus · S = Fertig";
                                         }
                                         if (root.activeKind === "routing_applied") {
-                                            return root.hardwareSinkLabelByName(root.activeRouteTarget);
+                                            return root.formatRouteTargets(root.activeRouteTargets);
                                         }
                                         if (root.activeLabel && root.activeLabel.length > 0) return root.activeLabel;
                                         return root.sinkDisplayName(Pipewire.defaultAudioSink, "");
@@ -784,12 +812,19 @@ ShellRoot {
                                     required property var modelData
                                     readonly property var node: modelData
                                     readonly property bool isDefault: Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
+                                    readonly property bool isRoutingSelected: (root.activeKind === "routing_pick" || root.activeKind === "routing_applied")
+                                        && root.nodeInTargetList(node.name, root.activeRouteTargets)
                                     readonly property bool isHighlighted: {
                                         if (root.activeKind === "defaultsink") return isDefault;
-                                        if (root.activeKind === "routing_pick") return true;
+                                        if (root.activeKind === "routing_pick") {
+                                            if (root.activeRouteTargets.length > 0) {
+                                                return isRoutingSelected;
+                                            }
+                                            return isDefault;
+                                        }
                                         if (root.activeKind === "routing_applied") {
-                                            if (root.activeRouteTarget.length > 0) {
-                                                return root.matchesSinkTarget(node.name, root.activeRouteTarget);
+                                            if (root.activeRouteTargets.length > 0) {
+                                                return isRoutingSelected;
                                             }
                                             return isDefault;
                                         }
@@ -840,7 +875,26 @@ ShellRoot {
                                             Item { Layout.fillWidth: true }
 
                                             Rectangle {
-                                                visible: knobCol.isDefault
+                                                visible: knobCol.isRoutingSelected
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: hwRouteLabel.implicitWidth + 8
+                                                radius: 7
+                                                color: root.withAlpha(root.activeGreen, 0.24)
+                                                border.width: 1
+                                                border.color: root.withAlpha(root.activeGreen, 0.75)
+
+                                                Text {
+                                                    id: hwRouteLabel
+                                                    anchors.centerIn: parent
+                                                    text: "✓ AKTIV"
+                                                    font.pixelSize: 8
+                                                    font.weight: Font.Bold
+                                                    color: root.activeGreen
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                visible: knobCol.isDefault && !knobCol.isRoutingSelected
                                                 Layout.preferredHeight: 15
                                                 Layout.preferredWidth: hwStdLabel.implicitWidth + 8
                                                 radius: 7
@@ -1073,6 +1127,7 @@ ShellRoot {
                                     readonly property bool isPlaying: !!root.sinkPlaying[node.id] && !isMuted
                                     readonly property string displayName: root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
                                     readonly property string routeTag: isSource ? "🎙️ INPUT" : root.virtualSinkRouteTag(node.name)
+                                    readonly property bool isSurround: !isSource && root.isSurroundVirtualSink(node.name)
 
                                     Layout.preferredWidth: 112
                                     Layout.preferredHeight: 214
@@ -1103,6 +1158,25 @@ ShellRoot {
                                             spacing: 4
 
                                             Item { Layout.fillWidth: true }
+
+                                            Rectangle {
+                                                visible: faderCol.isSurround
+                                                Layout.preferredHeight: 15
+                                                Layout.preferredWidth: fSurroundLabel.implicitWidth + 8
+                                                radius: 7
+                                                color: root.withAlpha(root.accentColor, 0.20)
+                                                border.width: 1
+                                                border.color: root.withAlpha(root.accentColor, 0.65)
+
+                                                Text {
+                                                    id: fSurroundLabel
+                                                    anchors.centerIn: parent
+                                                    text: "5.1"
+                                                    font.pixelSize: 8
+                                                    font.weight: Font.Bold
+                                                    color: root.accentColor
+                                                }
+                                            }
 
                                             Rectangle {
                                                 visible: faderCol.isMuted

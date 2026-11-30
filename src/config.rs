@@ -32,12 +32,39 @@ impl MediaAction {
     }
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelLayout {
+    #[default]
+    #[serde(rename = "stereo")]
+    Stereo,
+    #[serde(rename = "5.1")]
+    Surround51,
+}
+
+impl ChannelLayout {
+    #[must_use]
+    pub const fn is_stereo(&self) -> bool {
+        matches!(self, Self::Stereo)
+    }
+
+    #[must_use]
+    pub const fn channel_map(self) -> &'static str {
+        match self {
+            Self::Stereo => "front-left,front-right",
+            Self::Surround51 => "front-left,front-right,rear-left,rear-right,front-center,lfe",
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct VirtualSinkConfig {
     /// PipeWire/PulseAudio sink name (e.g. `mk_musik`).
     pub name: String,
     /// Human-readable description shown in KDE/pavucontrol and the OSD (e.g. `Musik`).
     pub label: String,
+    /// Audio channel layout (`"stereo"` default, or `"5.1"` for discrete 6-channel surround).
+    #[serde(default, skip_serializing_if = "ChannelLayout::is_stereo")]
+    pub channels: ChannelLayout,
     /// Optional fixed hardware output sink names (Voicemeeter A1/A2 style).
     /// When empty, audio routes dynamically to the current system default sink.
     #[serde(default)]
@@ -171,6 +198,25 @@ impl Config {
         json.push('\n');
         fs::write(&path, json)?;
         Ok(())
+    }
+
+    pub fn toggle_virtual_sink_output(&mut self, sink_name: &str, output_sink: &str) -> Option<Vec<String>> {
+        let vs = self.virtual_sinks.iter_mut().find(|vs| vs.name == sink_name)?;
+        if let Some(pos) = vs.outputs.iter().position(|o| o == output_sink) {
+            vs.outputs.remove(pos);
+        } else {
+            vs.outputs.push(output_sink.to_string());
+        }
+        Some(vs.outputs.clone())
+    }
+
+    #[must_use]
+    pub fn virtual_sink_outputs(&self, sink_name: &str) -> Vec<String> {
+        self.virtual_sinks
+            .iter()
+            .find(|vs| vs.name == sink_name)
+            .map(|vs| vs.outputs.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_virtual_sink_outputs(&mut self, sink_name: &str, outputs: Vec<String>) -> bool {

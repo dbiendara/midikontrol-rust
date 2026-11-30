@@ -263,10 +263,14 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
         .map(|out| parse_short_modules(&out))
         .unwrap_or_default();
 
-    let configured_names: HashSet<&str> = virtual_sinks.iter().map(|vs| vs.name.as_str()).collect();
+    let configured_by_name: HashMap<&str, &VirtualSinkConfig> = virtual_sinks
+        .iter()
+        .map(|vs| (vs.name.as_str(), vs))
+        .collect();
     let mut existing_null_sinks: HashSet<String> = HashSet::new();
 
-    // 1. Unload existing MidiKontrol loopbacks (we recreate them cleanly below) and orphaned null sinks.
+    // 1. Unload existing MidiKontrol loopbacks (we recreate them cleanly below), orphaned null sinks,
+    //    and any null sinks whose channel_map (stereo <-> 5.1) changed.
     for module in &modules {
         if module.name == "module-loopback" && module.args.contains(PROP_LOOPBACK_PREFIX) {
             let id_str = module.id.to_string();
@@ -274,8 +278,18 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
         } else if module.name == "module-null-sink"
             && let Some(sink_name) = extract_arg_value(&module.args, "sink_name")
         {
-            if configured_names.contains(sink_name) {
-                existing_null_sinks.insert(sink_name.to_string());
+            if let Some(vs) = configured_by_name.get(sink_name) {
+                let current_map = extract_arg_value(&module.args, "channel_map");
+                if current_map == Some(vs.channels.channel_map()) {
+                    existing_null_sinks.insert(sink_name.to_string());
+                } else {
+                    println!(
+                        "Kanal-Layout geändert für '{}' ({}) → erstelle neu...",
+                        vs.label, vs.name
+                    );
+                    let id_str = module.id.to_string();
+                    pactl_run(&["unload-module", &id_str]);
+                }
             } else if module.args.contains(PROP_VIRTUAL_MARKER) {
                 let id_str = module.id.to_string();
                 pactl_run(&["unload-module", &id_str]);
@@ -284,13 +298,14 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
     }
 
     // Determine a safe non-virtual default sink for dynamic loopbacks.
-    let current_default = get_default_sink().filter(|s| !configured_names.contains(s.as_str()));
+    let current_default = get_default_sink().filter(|s| !configured_by_name.contains_key(s.as_str()));
 
     // 2. Create missing virtual sinks and attach their loopback routes.
     for vs in virtual_sinks {
         if !existing_null_sinks.contains(&vs.name) {
             let escaped_label = escape_proplist_value(&vs.label);
             let sink_name_arg = format!("sink_name={}", vs.name);
+            let channel_map_arg = format!("channel_map={}", vs.channels.channel_map());
             let props_arg = format!(
                 "sink_properties=device.description=\"{escaped_label}\" {PROP_VIRTUAL_MARKER}"
             );
@@ -299,7 +314,7 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
                 "load-module",
                 "module-null-sink",
                 &sink_name_arg,
-                "channel_map=front-left,front-right",
+                &channel_map_arg,
                 &props_arg,
             ]);
         }

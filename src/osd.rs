@@ -15,7 +15,7 @@ struct OsdTrigger<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     muted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    route_target: Option<&'a str>,
+    route_targets: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u32>,
 }
@@ -51,7 +51,7 @@ fn write_trigger(
     label: &str,
     percent: i32,
     muted: Option<bool>,
-    route_target: Option<&str>,
+    route_targets: Option<&[String]>,
     timeout_ms: Option<u32>,
 ) {
     let path = trigger_path();
@@ -70,7 +70,7 @@ fn write_trigger(
         label,
         percent,
         muted,
-        route_target,
+        route_targets,
         timeout_ms,
     };
 
@@ -105,35 +105,44 @@ pub fn trigger_source(target: &str, percent: i32) {
 }
 
 pub fn trigger_source_mute(target: &str, muted: bool) {
-    write_trigger("source", target, source_label(target), -1, Some(muted), None, None);
+    write_trigger(
+        "source",
+        target,
+        source_label(target),
+        -1,
+        Some(muted),
+        None,
+        None,
+    );
 }
 
-pub fn trigger_routing_pick(virtual_sink: &str, label: &str, timeout_ms: u32) {
+pub fn trigger_routing_pick(
+    virtual_sink: &str,
+    label: &str,
+    route_targets: &[String],
+    timeout_ms: u32,
+) {
     write_trigger(
         "routing_pick",
         virtual_sink,
         label,
         -1,
         None,
-        None,
+        Some(route_targets),
         Some(timeout_ms),
     );
 }
 
-pub fn trigger_routing_applied(virtual_sink: &str, label: &str, output_sink: Option<&str>) {
+pub fn trigger_routing_applied(virtual_sink: &str, label: &str, route_targets: &[String]) {
     write_trigger(
         "routing_applied",
         virtual_sink,
         label,
         -1,
         None,
-        output_sink,
+        Some(route_targets),
         None,
     );
-}
-
-pub fn trigger_routing_cancelled() {
-    write_trigger("routing_cancel", "", "", -1, None, None, None);
 }
 
 #[cfg(test)]

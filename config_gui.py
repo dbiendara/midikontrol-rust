@@ -150,12 +150,25 @@ class MidiConfigApp:
             with self.config_path.open("w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
                 f.write("\n")
-            subprocess.run(["systemctl", "--user", "restart", SERVICE_NAME], check=False)
-            messagebox.showinfo(
-                "Erfolg",
-                "Konfiguration gespeichert und Dienst neu gestartet.\n"
-                "Virtuelle Sinks wurden in PipeWire synchronisiert.",
+            is_active = (
+                subprocess.run(
+                    ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
+                    check=False,
+                ).returncode
+                == 0
             )
+            if is_active:
+                messagebox.showinfo(
+                    "Erfolg",
+                    "Konfiguration gespeichert.\n"
+                    "MidiKontrol übernimmt die Änderungen direkt per Live-Reload (ohne Neustart).",
+                )
+            else:
+                subprocess.run(["systemctl", "--user", "start", SERVICE_NAME], check=False)
+                messagebox.showinfo(
+                    "Erfolg",
+                    "Konfiguration gespeichert und Dienst wieder gestartet.",
+                )
         except OSError as err:
             messagebox.showerror("Fehler", f"Konfiguration konnte nicht gespeichert werden: {err}")
 
@@ -202,7 +215,7 @@ class MidiConfigApp:
             command=lambda: self.config.update({"enable_blinking": self.blink_var.get()}),
         ).pack(side="left", padx=10)
 
-        ttk.Button(top, text="Speichern & Dienst START", command=self.save_and_restart).pack(side="right")
+        ttk.Button(top, text="Speichern (Live-Reload)", command=self.save_and_restart).pack(side="right")
 
     def _build_left_controls(self, parent: ttk.Frame) -> None:
         left_side = ttk.Frame(parent)
@@ -312,25 +325,28 @@ class MidiConfigApp:
             font=("Arial", 9),
         ).pack(pady=(0, 8))
 
-        cols = ("label", "name", "routing", "apps")
+        cols = ("label", "name", "channels", "routing", "apps")
         tree = ttk.Treeview(win, columns=cols, show="headings", height=11)
         tree.heading("label", text="Anzeigename")
         tree.heading("name", text="Sink-ID")
+        tree.heading("channels", text="Kanäle")
         tree.heading("routing", text="Ausgang (Routing)")
         tree.heading("apps", text="Auto-Routing Apps")
-        tree.column("label", width=130)
-        tree.column("name", width=120)
+        tree.column("label", width=110)
+        tree.column("name", width=110)
+        tree.column("channels", width=70)
         tree.column("routing", width=180)
-        tree.column("apps", width=200)
+        tree.column("apps", width=180)
         tree.pack(fill="both", expand=True, padx=12, pady=5)
 
         def populate() -> None:
             tree.delete(*tree.get_children())
             for idx, vs in enumerate(self.config.get("virtual_sinks", [])):
                 outputs = vs.get("outputs") or []
+                channels = "5.1" if vs.get("channels") == "5.1" else "Stereo"
                 routing = "Dynamisch (Standard-Ausgang)" if not outputs else f"Fest ({len(outputs)}): {', '.join(outputs)}"
                 apps = ", ".join(vs.get("apps") or []) or "Manuell (KDE/pavucontrol)"
-                tree.insert("", tk.END, iid=str(idx), values=(vs.get("label", ""), vs.get("name", ""), routing, apps))
+                tree.insert("", tk.END, iid=str(idx), values=(vs.get("label", ""), vs.get("name", ""), channels, routing, apps))
 
         def selected_index() -> int | None:
             sel = tree.selection()
@@ -385,7 +401,7 @@ class MidiConfigApp:
 
         dlg = tk.Toplevel(parent)
         dlg.title("Virtueller Sink bearbeiten" if existing else "Neuer Virtueller Sink")
-        dlg.geometry("520x620")
+        dlg.geometry("520x680")
         dlg.transient(parent)
 
         ttk.Label(dlg, text="Anzeigename (z.B. Musik, Browser, Games, Voice):").pack(anchor="w", padx=16, pady=(12, 2))
@@ -405,6 +421,14 @@ class MidiConfigApp:
                 name_var.set(slugify_sink_name(label_var.get()))
 
         label_var.trace_add("write", on_label_change)
+
+        # Channel layout section (Stereo vs 5.1)
+        ch_frame = ttk.Frame(dlg)
+        ch_frame.pack(fill="x", padx=16, pady=(10, 0))
+        ttk.Label(ch_frame, text="Kanal-Layout:", font=("Arial", 9, "bold")).pack(side="left", padx=(0, 12))
+        channels_var = tk.StringVar(value=existing.get("channels", "stereo") if existing else "stereo")
+        ttk.Radiobutton(ch_frame, text="Stereo (2.0)", variable=channels_var, value="stereo").pack(side="left", padx=4)
+        ttk.Radiobutton(ch_frame, text="5.1 Surround (6-Kanal)", variable=channels_var, value="5.1").pack(side="left", padx=8)
 
         # Routing section
         ttk.Separator(dlg, orient="horizontal").pack(fill="x", padx=16, pady=12)
@@ -494,7 +518,9 @@ class MidiConfigApp:
                 if cleaned and cleaned not in apps:
                     apps.append(cleaned)
 
-            entry = {"name": name, "label": lbl, "outputs": outputs, "apps": apps}
+            entry: dict = {"name": name, "label": lbl, "outputs": outputs, "apps": apps}
+            if channels_var.get() == "5.1":
+                entry["channels"] = "5.1"
             if edit_idx is None:
                 self.config["virtual_sinks"].append(entry)
             else:

@@ -6,12 +6,13 @@ mod osd;
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use midir::{MidiInput, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
 use zbus::blocking::Connection;
@@ -28,10 +29,13 @@ const ROUTING_PICK_TIMEOUT: Duration = Duration::from_secs(5);
 const SOLO_LONG_PRESS: Duration = Duration::from_millis(600);
 const KNOB_PICK_COOLDOWN: Duration = Duration::from_millis(500);
 const ROUTING_BLINK_INTERVAL: Duration = Duration::from_millis(140);
+const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const SELF_SAVE_IGNORE_WINDOW: Duration = Duration::from_millis(1200);
 
 type SharedMidiOut = Arc<Mutex<MidiOutputConnection>>;
 type SharedConfig = Arc<RwLock<Config>>;
 type SharedRouting = Arc<Mutex<RoutingState>>;
+type SharedSaveStamp = Arc<Mutex<Option<Instant>>>;
 
 #[derive(Debug, Clone)]
 struct RoutingPick {
@@ -56,7 +60,7 @@ struct RoutingState {
     next_id: u64,
     pressed_solo: Option<SoloPress>,
     active_pick: Option<RoutingPick>,
-    knob_cooldown: Option<(u8, Instant)>,
+    knob_cooldowns: HashMap<u8, Instant>,
 }
 
 impl RoutingState {
@@ -157,54 +161,114 @@ fn spawn_sleep_monitor(conn: SharedMidiOut, config: SharedConfig) {
     });
 }
 
-fn spawn_blink_monitor(conn: SharedMidiOut, config: &Config, routing: SharedRouting) {
-    if !config.enable_blinking || !config.has_blink_mappings() {
-        return;
-    }
-
-    let targets: Vec<(String, u8, bool)> = config
-        .mappings
-        .values()
-        .filter_map(|mapping| match mapping {
-            Mapping::VirtualSink {
-                target,
-                blink_led: Some(led_id),
-            } => Some((target.clone(), *led_id, config.is_static_led(*led_id))),
-            _ => None,
-        })
-        .collect();
-
+fn spawn_blink_monitor(conn: SharedMidiOut, config: SharedConfig, routing: SharedRouting) {
     thread::spawn(move || {
         let mut toggle = false;
-        let mut updates = Vec::with_capacity(targets.len());
+        let mut updates = Vec::new();
 
         loop {
             toggle = !toggle;
-            // Fetch sink-inputs and sink IDs once per tick outside the MIDI output mutex
-            let inputs = audio::get_sink_inputs();
-            let sink_ids = audio::get_sink_id_map();
-            let active_pick_led = routing.lock().ok().and_then(|r| r.active_pick_led());
+            let targets: Vec<(String, u8, bool)> = config
+                .read()
+                .ok()
+                .filter(|cfg| cfg.enable_blinking && cfg.has_blink_mappings())
+                .map(|cfg| {
+                    cfg.mappings
+                        .values()
+                        .filter_map(|mapping| match mapping {
+                            Mapping::VirtualSink {
+                                target,
+                                blink_led: Some(led_id),
+                            } => Some((target.clone(), *led_id, cfg.is_static_led(*led_id))),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
-            updates.clear();
-            for (target, led_id, is_static) in &targets {
-                if active_pick_led == Some(*led_id) {
-                    continue;
+            if !targets.is_empty() {
+                // Fetch sink-inputs and sink IDs once per tick outside the MIDI output mutex
+                let inputs = audio::get_sink_inputs();
+                let sink_ids = audio::get_sink_id_map();
+                let active_pick_led = routing.lock().ok().and_then(|r| r.active_pick_led());
+
+                updates.clear();
+                for (target, led_id, is_static) in &targets {
+                    if active_pick_led == Some(*led_id) {
+                        continue;
+                    }
+                    let on = if audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target) {
+                        toggle
+                    } else {
+                        *is_static
+                    };
+                    updates.push((*led_id, on));
                 }
-                let on = if audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target) {
-                    toggle
-                } else {
-                    *is_static
-                };
-                updates.push((*led_id, on));
-            }
 
-            if !updates.is_empty()
-                && let Ok(mut guard) = conn.lock()
-            {
-                midi::apply_led_states(&mut guard, &updates);
+                if !updates.is_empty()
+                    && let Ok(mut guard) = conn.lock()
+                {
+                    midi::apply_led_states(&mut guard, &updates);
+                }
             }
 
             thread::sleep(BLINK_INTERVAL);
+        }
+    });
+}
+
+fn spawn_config_watcher(
+    config: SharedConfig,
+    sync_tx: Sender<()>,
+    last_self_save: SharedSaveStamp,
+) {
+    let Some(path) = Config::find_config_path() else {
+        return;
+    };
+
+    thread::spawn(move || {
+        let mut last_mtime: Option<SystemTime> =
+            fs::metadata(&path).and_then(|m| m.modified()).ok();
+
+        loop {
+            thread::sleep(CONFIG_POLL_INTERVAL);
+            let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if last_mtime == Some(mtime) {
+                continue;
+            }
+            last_mtime = Some(mtime);
+
+            let is_self_save = last_self_save
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|ts| ts.elapsed() < SELF_SAVE_IGNORE_WINDOW);
+            if is_self_save {
+                continue;
+            }
+
+            // Brief settle delay in case an editor or config_gui.py is mid-write
+            thread::sleep(Duration::from_millis(80));
+            match Config::load_from_path(&path) {
+                Ok(new_cfg) => {
+                    println!(
+                        "Konfiguration live neu geladen ({} virtuelle Sinks, {} Mappings).",
+                        new_cfg.virtual_sinks.len(),
+                        new_cfg.mappings.len()
+                    );
+                    let vs_clone = new_cfg.virtual_sinks.clone();
+                    if let Ok(mut guard) = config.write() {
+                        *guard = new_cfg;
+                    }
+                    audio::sync_virtual_sinks(&vs_clone);
+                    let _ = sync_tx.send(());
+                }
+                Err(err) => {
+                    eprintln!("Warnung: Geänderte config.json ungültig (behalte alte Config): {err}");
+                }
+            }
         }
     });
 }
@@ -252,24 +316,31 @@ fn spawn_pulse_monitor(sync_tx: Sender<()>, config: SharedConfig) {
     });
 }
 
+fn save_config_recorded(cfg: &Config, last_self_save: &SharedSaveStamp) {
+    if let Ok(mut stamp) = last_self_save.lock() {
+        *stamp = Some(Instant::now());
+    }
+    if let Err(err) = cfg.save() {
+        eprintln!("Fehler beim Speichern von config.json: {err}");
+    }
+}
+
 fn apply_virtual_sink_routing(
     config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
     virtual_sink: &str,
     label: &str,
     outputs: Vec<String>,
     sync_tx: &Sender<()>,
 ) {
-    let route_target = outputs.first().cloned();
     let updated = {
         let Ok(mut guard) = config.write() else {
             return;
         };
-        if !guard.set_virtual_sink_outputs(virtual_sink, outputs) {
+        if !guard.set_virtual_sink_outputs(virtual_sink, outputs.clone()) {
             return;
         }
-        if let Err(err) = guard.save() {
-            eprintln!("Fehler beim Speichern von config.json: {err}");
-        }
+        save_config_recorded(&guard, last_self_save);
         let vs = guard
             .virtual_sinks
             .iter()
@@ -282,24 +353,62 @@ fn apply_virtual_sink_routing(
     if let (Some(vs), all_vs) = updated {
         audio::update_virtual_sink_routing(&vs, &all_vs);
     }
-    osd::trigger_routing_applied(virtual_sink, label, route_target.as_deref());
+    osd::trigger_routing_applied(virtual_sink, label, &outputs);
     let _ = sync_tx.send(());
 }
 
-fn reset_all_virtual_sinks_to_default(config: &SharedConfig, sync_tx: &Sender<()>) {
+fn toggle_virtual_sink_routing(
+    config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
+    virtual_sink: &str,
+    label: &str,
+    output_sink: &str,
+    sync_tx: &Sender<()>,
+) {
+    let updated = {
+        let Ok(mut guard) = config.write() else {
+            return;
+        };
+        let Some(new_outputs) = guard.toggle_virtual_sink_output(virtual_sink, output_sink) else {
+            return;
+        };
+        save_config_recorded(&guard, last_self_save);
+        let vs = guard
+            .virtual_sinks
+            .iter()
+            .find(|v| v.name == virtual_sink)
+            .cloned();
+        let all_vs = guard.virtual_sinks.clone();
+        (vs, all_vs, new_outputs)
+    };
+
+    if let (Some(vs), all_vs, new_outputs) = updated {
+        audio::update_virtual_sink_routing(&vs, &all_vs);
+        #[allow(clippy::cast_possible_truncation)]
+        let timeout_ms = ROUTING_PICK_TIMEOUT.as_millis() as u32;
+        osd::trigger_routing_pick(virtual_sink, label, &new_outputs, timeout_ms);
+    }
+    let _ = sync_tx.send(());
+}
+
+fn reset_all_virtual_sinks_to_default(
+    config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
+    sync_tx: &Sender<()>,
+) {
     let all_vs = {
         let Ok(mut guard) = config.write() else {
             return;
         };
         let changed = guard.reset_all_virtual_sink_outputs();
-        if changed && let Err(err) = guard.save() {
-            eprintln!("Fehler beim Speichern von config.json: {err}");
+        if changed {
+            save_config_recorded(&guard, last_self_save);
         }
         guard.virtual_sinks.clone()
     };
 
     audio::sync_virtual_sinks(&all_vs);
-    osd::trigger_routing_applied("", "Alle Kanäle", None);
+    osd::trigger_routing_applied("", "Alle Kanäle", &[]);
     let _ = sync_tx.send(());
 }
 
@@ -348,16 +457,22 @@ fn handle_solo_button(
     id: u8,
     value: u8,
     config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
     routing: &SharedRouting,
     conn: &SharedMidiOut,
     sync_tx: &Sender<()>,
 ) -> bool {
     let target_info = config.read().ok().and_then(|cfg| {
-        cfg.virtual_sink_for_solo_cc(id)
-            .map(|name| (name.to_string(), cfg.virtual_sink_label(name).to_string()))
+        cfg.virtual_sink_for_solo_cc(id).map(|name| {
+            (
+                name.to_string(),
+                cfg.virtual_sink_label(name).to_string(),
+                cfg.virtual_sink_outputs(name),
+            )
+        })
     });
 
-    let Some((virtual_sink, label)) = target_info else {
+    let Some((virtual_sink, label, current_outputs)) = target_info else {
         return false;
     };
 
@@ -379,6 +494,7 @@ fn handle_solo_button(
 
         // Long press (>= 600ms) resets the virtual sink back to dynamic default routing (STD)
         let cfg_clone = Arc::clone(config);
+        let save_clone = Arc::clone(last_self_save);
         let routing_clone = Arc::clone(routing);
         let sync_clone = sync_tx.clone();
         thread::spawn(move || {
@@ -403,14 +519,21 @@ fn handle_solo_button(
             };
 
             if let Some((vs_name, vs_label)) = triggered {
-                apply_virtual_sink_routing(&cfg_clone, &vs_name, &vs_label, Vec::new(), &sync_clone);
+                apply_virtual_sink_routing(
+                    &cfg_clone,
+                    &save_clone,
+                    &vs_name,
+                    &vs_label,
+                    Vec::new(),
+                    &sync_clone,
+                );
             }
         });
     } else {
         // Button released
         enum ReleaseAction {
             None,
-            Cancel,
+            Finish,
             StartPick(u64),
         }
 
@@ -429,7 +552,7 @@ fn handle_solo_button(
                 .is_some_and(|p| p.solo_cc == id && Instant::now() < p.expires_at)
             {
                 state.active_pick = None;
-                ReleaseAction::Cancel
+                ReleaseAction::Finish
             } else {
                 let pick_id = state.next_token();
                 state.active_pick = Some(RoutingPick {
@@ -445,14 +568,14 @@ fn handle_solo_button(
 
         match action {
             ReleaseAction::None => {}
-            ReleaseAction::Cancel => {
-                osd::trigger_routing_cancelled();
+            ReleaseAction::Finish => {
+                osd::trigger_routing_applied(&virtual_sink, &label, &current_outputs);
                 let _ = sync_tx.send(());
             }
             ReleaseAction::StartPick(pick_id) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let timeout_ms = ROUTING_PICK_TIMEOUT.as_millis() as u32;
-                osd::trigger_routing_pick(&virtual_sink, &label, timeout_ms);
+                osd::trigger_routing_pick(&virtual_sink, &label, &current_outputs, timeout_ms);
                 spawn_routing_blink(
                     Arc::clone(conn),
                     Arc::clone(routing),
@@ -480,13 +603,14 @@ fn handle_midi_cc(
     id: u8,
     value: u8,
     config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
     routing: &SharedRouting,
     conn: &SharedMidiOut,
     dbus_client: &DbusClient,
     last_vols: &mut HashMap<u8, i32>,
     sync_tx: &Sender<()>,
 ) {
-    if handle_solo_button(id, value, config, routing, conn, sync_tx) {
+    if handle_solo_button(id, value, config, last_self_save, routing, conn, sync_tx) {
         return;
     }
 
@@ -520,42 +644,49 @@ fn handle_midi_cc(
 
     match mapping {
         Mapping::Sink { target, .. } => {
-            // If routing-pick mode is active, turning any hardware knob assigns that output
-            // instead of changing the hardware sink's volume.
+            // If routing-pick mode is active, turning any hardware knob toggles that output on/off
+            // and extends the 5s window instead of changing the hardware sink's volume.
             let picked = {
                 let Ok(mut state) = routing.lock() else {
                     return;
                 };
-                if let Some(pick) = state.active_pick.as_ref() {
-                    if Instant::now() < pick.expires_at {
-                        let picked = state.active_pick.take();
-                        state.knob_cooldown = Some((id, Instant::now() + KNOB_PICK_COOLDOWN));
-                        picked
+                let now = Instant::now();
+                if state
+                    .knob_cooldowns
+                    .get(&id)
+                    .is_some_and(|&until| now < until)
+                {
+                    return;
+                }
+                if let Some(pick) = state.active_pick.as_mut() {
+                    if now < pick.expires_at {
+                        pick.expires_at = now + ROUTING_PICK_TIMEOUT;
+                        let cloned = pick.clone();
+                        state
+                            .knob_cooldowns
+                            .insert(id, now + KNOB_PICK_COOLDOWN);
+                        Some(cloned)
                     } else {
                         state.active_pick = None;
                         None
                     }
                 } else {
-                    if let Some((cd_id, until)) = state.knob_cooldown
-                        && cd_id == id
-                        && Instant::now() < until
-                    {
-                        return;
-                    }
                     None
                 }
             };
 
             if let Some(pick) = picked {
                 let cfg_clone = Arc::clone(config);
+                let save_clone = Arc::clone(last_self_save);
                 let sync_clone = sync_tx.clone();
                 let target_clone = target.clone();
                 thread::spawn(move || {
-                    apply_virtual_sink_routing(
+                    toggle_virtual_sink_routing(
                         &cfg_clone,
+                        &save_clone,
                         &pick.virtual_sink,
                         &pick.label,
-                        vec![target_clone],
+                        &target_clone,
                         &sync_clone,
                     );
                 });
@@ -621,9 +752,10 @@ fn handle_midi_cc(
                     }
                     MediaAction::ResetVirtualSinks => {
                         let cfg_clone = Arc::clone(config);
+                        let save_clone = Arc::clone(last_self_save);
                         let sync_clone = sync_tx.clone();
                         thread::spawn(move || {
-                            reset_all_virtual_sinks_to_default(&cfg_clone, &sync_clone);
+                            reset_all_virtual_sinks_to_default(&cfg_clone, &save_clone, &sync_clone);
                         });
                     }
                     _ => dbus_client.send_mpris_action(action),
@@ -647,6 +779,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let config: SharedConfig = Arc::new(RwLock::new(initial_config));
     let routing: SharedRouting = Arc::new(Mutex::new(RoutingState::default()));
+    let last_self_save: SharedSaveStamp = Arc::new(Mutex::new(None));
 
     let dbus_client = match DbusClient::new() {
         Ok(client) => Arc::new(client),
@@ -667,15 +800,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             midi::flash_all_leds(&mut guard);
             midi::apply_led_states(&mut guard, &states);
         }
-        spawn_blink_monitor(Arc::clone(&shared_conn), &cfg_guard, Arc::clone(&routing));
     }
 
     let sync_tx = spawn_led_sync_worker(Arc::clone(&shared_conn), Arc::clone(&config));
+    spawn_blink_monitor(
+        Arc::clone(&shared_conn),
+        Arc::clone(&config),
+        Arc::clone(&routing),
+    );
     spawn_sleep_monitor(Arc::clone(&shared_conn), Arc::clone(&config));
     spawn_pulse_monitor(sync_tx.clone(), Arc::clone(&config));
+    spawn_config_watcher(
+        Arc::clone(&config),
+        sync_tx.clone(),
+        Arc::clone(&last_self_save),
+    );
 
     let mut last_vols = HashMap::<u8, i32>::new();
     let loop_config = Arc::clone(&config);
+    let loop_save = Arc::clone(&last_self_save);
     let loop_routing = Arc::clone(&routing);
     let loop_conn = Arc::clone(&shared_conn);
     let loop_dbus = Arc::clone(&dbus_client);
@@ -691,6 +834,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 message[1],
                 message[2],
                 &loop_config,
+                &loop_save,
                 &loop_routing,
                 &loop_conn,
                 &loop_dbus,
