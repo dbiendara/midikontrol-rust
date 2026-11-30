@@ -6,23 +6,24 @@ MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nan
 
 - **Voicemeeter-Style Virtual Sinks:**
   - Automatically creates and synchronizes PipeWire/PulseAudio virtual sinks (`module-null-sink` + `module-loopback`) on startup and wake from sleep.
-  - **Flexible Bus Routing:** Each virtual sink either follows the system's **Default Sink dynamically** (automatically re-routing when you switch outputs via Cycle/CC 46 or Plasma) or locks onto one or more **fixed hardware outputs** (Voicemeeter A1/A2/A3 style).
-  - **Manual + Optional Auto-Routing:** Bind any application to a virtual sink in KDE Audio Mixer / `pavucontrol` / Helvum, or define optional `apps` rules per virtual sink so new streams are routed automatically once on launch.
+  - **Flexible Bus Routing:** Each virtual sink either follows the system's **Default Sink dynamically** (live loopback rebinding whenever you switch outputs via nanoKONTROL2, StreamDeck, or Plasma — even while audio is playing) or locks onto one or more **fixed hardware outputs** (Voicemeeter A1/A2/A3 style).
+  - **Live Hardware Routing via S-Buttons:** Short-press a virtual sink's Solo (`S`) button (CC `32`–`39`) to enter a 5-second routing-pick mode, then turn any hardware knob to route that channel live (saved to `config.json`, without changing the knob's volume). Long-press `S` (~0.6 s) to reset the channel back to dynamic default (`→ STD`).
+  - **Manual + Optional Auto-Routing:** Bind any application (including Wine/Proton apps via `winepulse.drv` or `PULSE_SINK=mk_...`) to a virtual sink in KDE Audio Mixer / `pavucontrol` / Helvum, or define optional `apps` rules per virtual sink.
 - **Volume & Media Control:**
-  - Map faders to virtual sinks (`VirtualSink`), knobs to hardware outputs (`Sink`), and inputs (`Source`).
-  - Dedicated mute buttons (`MuteVirtualSink`, `MuteSink`, `MuteSource`) and MPRIS media buttons (`play`, `stop`, `prev`, `next`, `defaultsink`).
+  - Map faders to virtual sinks (`VirtualSink`) and inputs (`Source`), and upper knobs to hardware outputs (`Sink`), with optional custom OSD `label`s.
+  - Dedicated mute buttons (`MuteVirtualSink`, `MuteSink`, `MuteSource` — all triggering the OSD) and media/routing buttons (`play`, `stop`, `prev`, `next`, `defaultsink`, `defaultsink_next`, `defaultsink_prev`, `reset_virtual_sinks`).
+  - **Ordered Default-Sink Cycling:** `defaultsink_prev` / `defaultsink_next` (e.g. `Track <` / `Track >`) step backward/forward through connected hardware sinks in exact knob/OSD order.
 - **LED Feedback:**
   - **Mute Sync:** LEDs reflect the current mute status of virtual sinks, hardware sinks, and sources.
   - **Static LEDs:** Keeps specific buttons illuminated for visibility.
-  - **Activity Blinking:** LEDs can blink when any application is actively playing audio through a mapped virtual sink.
+  - **Activity & Routing Blinking:** LEDs blink when audio is actively playing through a mapped virtual sink, and fast-blink during S-button routing-pick mode.
   - **Startup Animation:** A randomized LED flash sequence on startup and wake from sleep.
 - **Quickshell nanoKONTROL2 OSD:**
   - Mirrors the physical layout of the KORG nanoKONTROL2 in the lower third of **every connected monitor**:
-    - **Top Row (Rotary Knobs):** Hardware output sinks rendered as 270° rotary dials with live VU activity rings, `★ STD` default badge, and mute indicators.
-    - **Bottom Row (Vertical Faders):** Virtual sinks rendered as vertical faders with tactile fader caps, live VU meters, routing badges (`→ STD` / `→ BUS`), and activity badges.
+    - **Top Row (Rotary Knobs):** Hardware output sinks rendered as 270° rotary dials with live VU activity rings, `★ STD` default badge, custom labels, and mute indicators.
+    - **Bottom Row (Vertical Faders):** Configured microphones (`Source`, including PipeWire `Audio/Source/Virtual` like `easyeffects_source`) and virtual sinks (`VirtualSink`) rendered as vertical faders with tactile fader caps, smooth analog-style VU meters, live routing tags (`→ STD` / `→ <Target Name>` / `→ N× BUS`), and activity/mute badges.
   - **Dynamic Ordering:** Automatically reads `~/.config/midicontrol/config.json` and sorts knobs and faders by their MIDI CC IDs.
-  - **Microphone Strip:** Shows a compact bar below the mixer whenever a microphone (`Source`) is adjusted.
-  - **Auto-Hide:** Smoothly fades out after 2.2 seconds and is completely click-through.
+  - **Auto-Hide:** Smoothly fades out after 3.2 seconds (5 seconds during routing-pick mode) and is completely click-through.
 - **System Integration:**
   - **Sleep/Wake Support:** Automatically re-syncs virtual sinks and LED states when the system wakes from sleep using `zbus` (`login1`).
   - **Real-time Monitoring:** Listens via `pactl subscribe` for mute changes, default sink switches, and newly spawned app streams.
@@ -87,11 +88,11 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
 | :--- | :--- | :--- |
 | `VirtualSink` | Virtual Sink `name` | Sets volume for a virtual mixer channel (optional `blink_led`). |
 | `MuteVirtualSink` | Virtual Sink `name` | Toggles mute for a virtual mixer channel. |
-| `Sink` | Hardware Sink Name | Sets volume for a physical output device (upper knobs). |
+| `Sink` | Hardware Sink Name | Sets volume for a physical output device (upper knobs; optional custom OSD `label`). |
 | `MuteSink` | Hardware Sink Name | Toggles mute for a physical output device. |
-| `Source` | Source Name | Sets volume for an input device (microphone). |
-| `MuteSource` | Source Name | Toggles mute for an input device. |
-| `Media` | `play`, `stop`, `prev`, `next`, `defaultsink` | Controls MPRIS media players or cycles the default hardware sink (excluding virtual sinks). |
+| `Source` | Source Name | Sets volume for an input device / microphone (optional custom OSD `label`). |
+| `MuteSource` | Source Name | Toggles mute for an input device and shows the OSD. |
+| `Media` | `play`, `stop`, `prev`, `next`, `defaultsink`, `defaultsink_next`, `defaultsink_prev`, `reset_virtual_sinks` | Controls MPRIS media players, cycles the default hardware sink in knob order, or resets all virtual sinks back to dynamic default routing (`→ STD`). |
 
 ### Visual Configuration Tool (GUI)
 
