@@ -56,6 +56,7 @@ impl DbusClient {
             MediaAction::DefaultSink
             | MediaAction::DefaultSinkPrev
             | MediaAction::ResetVirtualSinks
+            | MediaAction::ToggleUpmix
             | MediaAction::Unknown => return,
         };
 

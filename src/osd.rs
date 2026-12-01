@@ -105,6 +105,19 @@ pub fn trigger_default_sink() {
     write_trigger("defaultsink", "", "", -1, None, None, None, None);
 }
 
+pub fn trigger_upmix_toggle(active: bool, target_sink: &str, label: &str) {
+    write_trigger(
+        "upmix_toggle",
+        target_sink,
+        label,
+        -1,
+        None,
+        Some(active),
+        None,
+        None,
+    );
+}
+
 pub fn trigger_source(target: &str, percent: i32) {
     write_trigger("source", target, source_label(target), percent, None, None, None, None);
 }

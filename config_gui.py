@@ -33,6 +33,7 @@ MEDIA_TARGETS = (
     "defaultsink_next",
     "defaultsink_prev",
     "reset_virtual_sinks",
+    "toggle_upmix",
 )
 
 COLORS = {

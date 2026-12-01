@@ -13,6 +13,7 @@ pub enum MediaAction {
     DefaultSink,
     DefaultSinkPrev,
     ResetVirtualSinks,
+    ToggleUpmix,
     Unknown,
 }
 
@@ -27,6 +28,7 @@ impl MediaAction {
             "defaultsink" | "defaultsink_next" => Self::DefaultSink,
             "defaultsink_prev" => Self::DefaultSinkPrev,
             "reset_virtual_sinks" => Self::ResetVirtualSinks,
+            "toggle_upmix" | "upmix" => Self::ToggleUpmix,
             _ => Self::Unknown,
         }
     }

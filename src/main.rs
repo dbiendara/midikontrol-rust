@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -921,6 +921,55 @@ fn handle_midi_cc(
                         let sync_clone = sync_tx.clone();
                         thread::spawn(move || {
                             reset_all_virtual_sinks_to_default(&cfg_clone, &save_clone, &sync_clone);
+                        });
+                    }
+                    MediaAction::ToggleUpmix => {
+                        let cfg_clone = Arc::clone(config);
+                        let sync_clone = sync_tx.clone();
+                        let conn_clone = Arc::clone(conn);
+                        let overrides_clone = Arc::clone(led_overrides);
+                        thread::spawn(move || {
+                            static PREV_UPMIX_SINK: OnceLock<Mutex<Option<String>>> =
+                                OnceLock::new();
+                            let prev_lock = PREV_UPMIX_SINK.get_or_init(|| Mutex::new(None));
+                            let virtual_sinks = cfg_clone
+                                .read()
+                                .map(|g| g.virtual_sinks.clone())
+                                .unwrap_or_default();
+
+                            let (active, target_sink) = {
+                                let mut prev_guard = prev_lock
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                audio::toggle_upmix(&virtual_sinks, &mut prev_guard)
+                            };
+
+                            let label = if active {
+                                "5.1 Upmix".to_string()
+                            } else {
+                                cfg_clone
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| {
+                                        g.mappings.values().find_map(|m| match m {
+                                            Mapping::Sink { target, label }
+                                                if target == &target_sink =>
+                                            {
+                                                label.clone()
+                                            }
+                                            _ => None,
+                                        })
+                                    })
+                                    .unwrap_or_default()
+                            };
+
+                            if !overrides_clone.is_overridden(id)
+                                && let Ok(mut guard) = conn_clone.lock()
+                            {
+                                midi::set_led(&mut guard, id, active);
+                            }
+                            osd::trigger_upmix_toggle(active, &target_sink, &label);
+                            let _ = sync_clone.send(());
                         });
                     }
                     _ => dbus_client.send_mpris_action(action),

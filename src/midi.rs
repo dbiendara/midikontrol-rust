@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::audio;
-use crate::config::{Config, Mapping};
+use crate::config::{Config, Mapping, MediaAction};
 
 pub const NANO_LEDS: &[u8] = &[
     32, 33, 34, 35, 36, 37, 38, 39,
@@ -92,6 +92,9 @@ pub fn collect_led_states(config: &Config) -> Vec<(u8, bool)> {
             }
             Mapping::MuteSink { target } | Mapping::MuteVirtualSink { target } => {
                 states.push((id, audio::is_device_muted(false, target)));
+            }
+            Mapping::Media { .. } if mapping.media_action() == Some(MediaAction::ToggleUpmix) => {
+                states.push((id, audio::is_upmix_active()));
             }
             _ => {}
         }

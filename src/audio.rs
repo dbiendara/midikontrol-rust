@@ -1,13 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::Mutex;
 
 use crate::config::{DEFAULT_MONITOR_BUS_SINK, VirtualSinkConfig};
+
+static LOOPBACK_LOCK: Mutex<()> = Mutex::new(());
 
 const PROP_VIRTUAL_MARKER: &str = "midikontrol.virtual=true";
 const PROP_LOOPBACK_PREFIX: &str = "midikontrol.loopback=";
 const PROP_MONITOR_PREFIX: &str = "midikontrol.monitor=";
 const PROP_MONITOR_BUS_MARKER: &str = "midikontrol.monitor_bus=true";
 const MONITOR_QUANTUM: &str = "128";
+pub const UPMIX_SINK_NAME: &str = "Stereo_to_5.1";
+pub const SURROUND_51_SINK_NAME: &str = "alsa_output.pci-0000_0d_00.4.iec958-ac3-surround-51";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinkInputInfo {
@@ -317,10 +322,18 @@ pub fn sync_monitor_bus(enabled: bool) {
     });
 
     if enabled {
-        if existing.is_none() {
+        let needs_recreate = existing
+            .is_some_and(|m| !m.args.contains(&format!("node.latency={MONITOR_QUANTUM}/48000")));
+        if needs_recreate && let Some(module) = existing {
+            let id_str = module.id.to_string();
+            pactl_run(&["unload-module", &id_str]);
+        }
+
+        if existing.is_none() || needs_recreate {
             let sink_name_arg = format!("sink_name={DEFAULT_MONITOR_BUS_SINK}");
-            let props_arg =
-                format!("sink_properties=device.description=\"Monitor\" {PROP_MONITOR_BUS_MARKER}");
+            let props_arg = format!(
+                "sink_properties=device.description=\"Monitor\" node.latency={MONITOR_QUANTUM}/48000 {PROP_MONITOR_BUS_MARKER}"
+            );
             println!("Erstelle Monitor-Bus '{DEFAULT_MONITOR_BUS_SINK}'...");
             pactl_run(&[
                 "load-module",
@@ -381,11 +394,6 @@ fn disconnect_playback_links(links_out: &str, node_name: &str) {
     }
 }
 
-fn set_pipewire_monitor_quantum(active: bool) {
-    let val = if active { MONITOR_QUANTUM } else { "0" };
-    let _ = cmd_run("pw-metadata", &["-n", "settings", "0", "clock.force-quantum", val]);
-}
-
 fn unload_legacy_monitor_loopbacks(source_name: &str) {
     let modules = pactl_output(&["list", "short", "modules"])
         .map(|out| parse_short_modules(&out))
@@ -428,13 +436,11 @@ pub fn set_source_monitor(
 
     if !enabled {
         set_device_mute(false, DEFAULT_MONITOR_BUS_SINK, true);
-        set_pipewire_monitor_quantum(false);
         return false;
     }
 
     let Some(resolved_sink) = resolve_monitor_sink(monitor_sink, virtual_sinks) else {
         set_device_mute(false, DEFAULT_MONITOR_BUS_SINK, true);
-        set_pipewire_monitor_quantum(false);
         return false;
     };
 
@@ -460,7 +466,6 @@ pub fn set_source_monitor(
     };
 
     set_device_mute(false, DEFAULT_MONITOR_BUS_SINK, !active);
-    set_pipewire_monitor_quantum(active);
     active
 }
 
@@ -562,6 +567,9 @@ fn load_virtual_sink_loopbacks(vs: &VirtualSinkConfig, current_default: Option<&
 
 /// Update loopback routes for a single virtual sink without disturbing any other virtual sinks.
 pub fn update_virtual_sink_routing(vs: &VirtualSinkConfig, all_virtual_sinks: &[VirtualSinkConfig]) {
+    let _guard = LOOPBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let modules = pactl_output(&["list", "short", "modules"])
         .map(|out| parse_short_modules(&out))
         .unwrap_or_default();
@@ -585,6 +593,9 @@ pub fn update_virtual_sink_routing(vs: &VirtualSinkConfig, all_virtual_sinks: &[
 /// - Orphaned `midikontrol` virtual sinks that were removed from `config.json` are unloaded.
 /// - Loopback routes are refreshed so dynamic (default sink) and fixed (A1/A2) outputs match config.
 pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
+    let _guard = LOOPBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let modules = pactl_output(&["list", "short", "modules"])
         .map(|out| parse_short_modules(&out))
         .unwrap_or_default();
@@ -655,6 +666,9 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
 /// (the underlying `module-null-sink` stays alive so playing apps remain seamlessly connected).
 /// This guarantees immediate live audio switching in PipeWire even while streams are active.
 pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig]) {
+    let _guard = LOOPBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(default_sink) = get_default_sink() else {
         return;
     };
@@ -676,7 +690,7 @@ pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig])
             })
             .collect();
 
-        let already_on_default = !matching.is_empty()
+        let already_on_default = matching.len() == 1
             && matching
                 .iter()
                 .all(|m| extract_arg_value(&m.args, "sink") == Some(default_sink.as_str()));
@@ -856,6 +870,93 @@ pub fn switch_default_sink(
         pactl_run(&["set-default-sink", &next_sink]);
         reroute_dynamic_loopbacks_to_default(virtual_sinks);
     }
+}
+
+/// Check whether the virtual 5.1 Upmix sink (`Stereo_to_5.1`) is currently the system default sink.
+#[must_use]
+pub fn is_upmix_active() -> bool {
+    get_default_sink().is_some_and(|s| s.eq_ignore_ascii_case(UPMIX_SINK_NAME))
+}
+
+/// Toggle the system default sink between `Stereo_to_5.1` (5.1 Upmix) and the previously active
+/// hardware sink (or the discrete 5.1 sink as fallback).
+/// Starts `pipewire-upmix.service` on demand if `Stereo_to_5.1` does not exist yet.
+/// Returns `(upmix_now_active, resulting_sink_name)`.
+pub fn toggle_upmix(
+    virtual_sinks: &[VirtualSinkConfig],
+    previous_sink: &mut Option<String>,
+) -> (bool, String) {
+    let current = get_default_sink().unwrap_or_default();
+    let sinks = get_sink_id_map();
+
+    if current.eq_ignore_ascii_case(UPMIX_SINK_NAME) {
+        let target = previous_sink
+            .as_deref()
+            .filter(|s| {
+                !s.eq_ignore_ascii_case(UPMIX_SINK_NAME)
+                    && *s != DEFAULT_MONITOR_BUS_SINK
+                    && !virtual_sinks.iter().any(|vs| vs.name == *s)
+                    && sinks.contains_key(*s)
+            })
+            .map(ToString::to_string)
+            .or_else(|| {
+                sinks
+                    .contains_key(SURROUND_51_SINK_NAME)
+                    .then(|| SURROUND_51_SINK_NAME.to_string())
+            })
+            .or_else(|| {
+                sinks
+                    .keys()
+                    .find(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        !lower.contains("easyeffects")
+                            && lower != "stereo_to_5.1"
+                            && name.as_str() != DEFAULT_MONITOR_BUS_SINK
+                            && !virtual_sinks.iter().any(|vs| vs.name == **name)
+                    })
+                    .cloned()
+            });
+
+        if let Some(fallback) = target {
+            pactl_run(&["set-default-sink", &fallback]);
+            reroute_dynamic_loopbacks_to_default(virtual_sinks);
+            return (false, fallback);
+        }
+        return (true, current);
+    }
+
+    if !current.is_empty()
+        && current != DEFAULT_MONITOR_BUS_SINK
+        && !virtual_sinks.iter().any(|vs| vs.name == current)
+    {
+        *previous_sink = Some(current.clone());
+    }
+
+    let mut upmix_ready = sinks
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(UPMIX_SINK_NAME));
+
+    if !upmix_ready {
+        let _ = cmd_run("systemctl", &["--user", "start", "pipewire-upmix.service"]);
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if get_sink_id_map()
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(UPMIX_SINK_NAME))
+            {
+                upmix_ready = true;
+                break;
+            }
+        }
+    }
+
+    if upmix_ready {
+        pactl_run(&["set-default-sink", UPMIX_SINK_NAME]);
+        reroute_dynamic_loopbacks_to_default(virtual_sinks);
+        return (true, UPMIX_SINK_NAME.to_string());
+    }
+
+    (false, current)
 }
 
 #[cfg(test)]
