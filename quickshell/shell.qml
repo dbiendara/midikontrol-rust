@@ -48,6 +48,31 @@ ShellRoot {
 
     // Whether the OSD is currently requested to be visible (drives fade in/out)
     property bool osdVisible: false
+    // Persistent click-through desktop widget on the wallpaper (WlrLayer.Bottom, primary screen, bottom-left)
+    property bool desktopWidgetEnabled: true
+    property string primaryScreenName: ""
+    readonly property var primaryScreen: {
+        const screens = Quickshell.screens;
+        if (!screens || screens.length === 0) return null;
+        if (root.primaryScreenName.length > 0) {
+            for (let i = 0; i < screens.length; i++) {
+                if (screens[i] && screens[i].name === root.primaryScreenName) {
+                    return screens[i];
+                }
+            }
+        }
+        // Fallback: widest landscape screen, otherwise first screen
+        let best = screens[0];
+        for (let i = 1; i < screens.length; i++) {
+            const s = screens[i];
+            if (s && (!best || (s.width > s.height && (best.width <= best.height || s.width > best.width)))) {
+                best = s;
+            }
+        }
+        return best;
+    }
+    readonly property bool outputPeaksActive: root.osdVisible || (root.desktopWidgetEnabled && root.primaryScreen !== null)
+
     property string activeKind: "sink"
     property string activeTarget: ""
     property string activeLabel: ""
@@ -409,12 +434,12 @@ ShellRoot {
         return result;
     }
 
-    readonly property var fallbackSourceNames: {
+    readonly property var fallbackSourceNodes: {
         const result = [];
         for (let i = 0; i < root.faderNodes.length; i++) {
             const node = root.faderNodes[i];
             if (node && !node.isSink && !node.audio && node.name) {
-                result.push(node.name);
+                result.push(node);
             }
         }
         return result;
@@ -537,7 +562,9 @@ ShellRoot {
         }
     }
 
-    // Single shared peak monitor per sink (active only while OSD is shown)
+    // Single shared peak monitor per sink/source:
+    // - Output sinks & virtual sinks stay live while either the OSD or the desktop widget is active
+    // - Input sources (microphones) are only monitored while the short OSD overlay is visible
     Variants {
         model: root.allTrackedSinks
 
@@ -545,12 +572,23 @@ ShellRoot {
             id: monitorHolder
             required property var modelData
             readonly property int nodeId: modelData ? modelData.id : -1
+            readonly property bool monitorActive: (modelData && modelData.isSink) ? root.outputPeaksActive : root.osdVisible
             property real targetPeak: 0.0
             property real smoothedPeak: 0.0
 
+            onMonitorActiveChanged: {
+                if (!monitorActive) {
+                    holdTimer.stop();
+                    monitorHolder.targetPeak = 0.0;
+                    monitorHolder.smoothedPeak = 0.0;
+                    root.setSinkPlaying(monitorHolder.nodeId, false);
+                    root.setSinkPeak(monitorHolder.nodeId, 0.0);
+                }
+            }
+
             property PwNodePeakMonitor monitor: PwNodePeakMonitor {
                 node: monitorHolder.modelData
-                enabled: root.osdVisible
+                enabled: monitorHolder.monitorActive
                 onPeakChanged: {
                     const p = isNaN(peak) ? 0.0 : peak;
                     const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
@@ -566,11 +604,11 @@ ShellRoot {
                 }
             }
 
-            // Smooth VU ballistics: relaxed decay at ~30fps while OSD is visible
+            // Smooth VU ballistics: relaxed decay at ~30fps while active
             property Timer decayTimer: Timer {
                 interval: 33
                 repeat: true
-                running: root.osdVisible && (monitorHolder.smoothedPeak > 0.003 || monitorHolder.targetPeak > 0.003)
+                running: monitorHolder.monitorActive && (monitorHolder.smoothedPeak > 0.003 || monitorHolder.targetPeak > 0.003)
                 onTriggered: {
                     const cur = monitorHolder.smoothedPeak;
                     const tgt = monitorHolder.targetPeak;
@@ -597,30 +635,22 @@ ShellRoot {
                     root.setSinkPlaying(monitorHolder.nodeId, false);
                 }
             }
-
-            property Connections osdConn: Connections {
-                target: root
-                function onOsdVisibleChanged() {
-                    if (!root.osdVisible) {
-                        holdTimer.stop();
-                        monitorHolder.targetPeak = 0.0;
-                        monitorHolder.smoothedPeak = 0.0;
-                        root.setSinkPlaying(monitorHolder.nodeId, false);
-                        root.setSinkPeak(monitorHolder.nodeId, 0.0);
-                    }
-                }
-            }
         }
     }
 
-    // Poll volume/mute via pactl for virtual sources without PwNode.audio (e.g. easyeffects_source)
+    // Poll volume/mute via pactl and stream live peak levels via parec for virtual sources
+    // without PwNode.audio (e.g. easyeffects_source, media.class=Audio/Source/Virtual),
+    // where Quickshell's PwNodePeakMonitor does not attach.
     Variants {
-        model: root.fallbackSourceNames
+        model: root.fallbackSourceNodes
 
         QtObject {
             id: srcPoller
-            required property string modelData
-            readonly property string sourceName: modelData
+            required property var modelData
+            readonly property int nodeId: modelData ? modelData.id : -1
+            readonly property string sourceName: (modelData && modelData.name) ? modelData.name : ""
+            property real targetPeak: 0.0
+            property real smoothedPeak: 0.0
 
             property Process proc: Process {
                 command: ["sh", "-c", "pactl get-source-volume \"$1\" && pactl get-source-mute \"$1\"", "_", srcPoller.sourceName]
@@ -637,17 +667,113 @@ ShellRoot {
                 }
             }
 
+            property Process peakProc: Process {
+                running: root.osdVisible && srcPoller.sourceName.length > 0
+                command: [
+                    "python3", "-u", "-c",
+                    "import ctypes, signal, struct, subprocess, sys\n" +
+                    "def pdeath():\n" +
+                    "    try:\n" +
+                    "        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)\n" +
+                    "    except Exception:\n" +
+                    "        pass\n" +
+                    "src = sys.argv[1]\n" +
+                    "p = subprocess.Popen(['parec', '--device=' + src, '--format=float32le', '--channels=1', '--rate=8000', '--latency-msec=30', '--process-time-msec=20', '--client-name=midikontrol-osd', '--stream-name=peak-meter'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=pdeath)\n" +
+                    "def stop(*_):\n" +
+                    "    try: p.terminate()\n" +
+                    "    except Exception: pass\n" +
+                    "    sys.exit(0)\n" +
+                    "signal.signal(signal.SIGTERM, stop)\n" +
+                    "signal.signal(signal.SIGINT, stop)\n" +
+                    "chunk = 256 * 4\n" +
+                    "try:\n" +
+                    "    while True:\n" +
+                    "        data = p.stdout.read(chunk)\n" +
+                    "        if not data or len(data) < 4: break\n" +
+                    "        n = len(data) // 4\n" +
+                    "        vals = struct.unpack('<' + str(n) + 'f', data[:n*4])\n" +
+                    "        pk = max(abs(v) for v in vals)\n" +
+                    "        sys.stdout.write(f'{pk:.6f}\\n')\n" +
+                    "        sys.stdout.flush()\n" +
+                    "finally:\n" +
+                    "    try: p.terminate()\n" +
+                    "    except Exception: pass\n",
+                    srcPoller.sourceName
+                ]
+                stdout: SplitParser {
+                    onRead: data => {
+                        if (!root.osdVisible) return;
+                        const p = parseFloat(data);
+                        if (isNaN(p)) return;
+                        const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
+                        srcPoller.targetPeak = visual;
+                        if (visual > srcPoller.smoothedPeak) {
+                            srcPoller.smoothedPeak = srcPoller.smoothedPeak + (visual - srcPoller.smoothedPeak) * 0.45;
+                            root.setSinkPeak(srcPoller.nodeId, srcPoller.smoothedPeak);
+                        }
+                        if (p > 0.0015) {
+                            root.setSinkPlaying(srcPoller.nodeId, true);
+                            srcHoldTimer.restart();
+                        }
+                    }
+                }
+            }
+
+            property Timer srcDecayTimer: Timer {
+                interval: 33
+                repeat: true
+                running: root.osdVisible && (srcPoller.smoothedPeak > 0.003 || srcPoller.targetPeak > 0.003)
+                onTriggered: {
+                    const cur = srcPoller.smoothedPeak;
+                    const tgt = srcPoller.targetPeak;
+                    let next = cur;
+                    if (tgt > cur) {
+                        next = cur + (tgt - cur) * 0.35;
+                    } else {
+                        next = Math.max(tgt, cur * 0.88 - 0.004);
+                    }
+                    if (next < 0.003 && tgt < 0.003) {
+                        next = 0.0;
+                    }
+                    srcPoller.smoothedPeak = next;
+                    root.setSinkPeak(srcPoller.nodeId, next);
+                }
+            }
+
+            property Timer srcHoldTimer: Timer {
+                interval: 700
+                repeat: false
+                onTriggered: {
+                    srcPoller.targetPeak = 0.0;
+                    root.setSinkPlaying(srcPoller.nodeId, false);
+                }
+            }
+
             property Connections osdConn: Connections {
                 target: root
                 function onOsdVisibleChanged() {
-                    if (root.osdVisible && !srcPoller.proc.running) {
-                        srcPoller.proc.running = true;
+                    if (root.osdVisible) {
+                        if (!srcPoller.proc.running && srcPoller.sourceName.length > 0) {
+                            srcPoller.proc.running = true;
+                        }
+                    } else {
+                        srcHoldTimer.stop();
+                        srcPoller.targetPeak = 0.0;
+                        srcPoller.smoothedPeak = 0.0;
+                        root.setSinkPlaying(srcPoller.nodeId, false);
+                        root.setSinkPeak(srcPoller.nodeId, 0.0);
                     }
                 }
             }
 
             Component.onCompleted: {
-                proc.running = true;
+                if (sourceName.length > 0) {
+                    proc.running = true;
+                }
+            }
+
+            Component.onDestruction: {
+                peakProc.running = false;
             }
         }
     }
@@ -718,8 +844,33 @@ ShellRoot {
         }
     }
 
-    // IPC for manual testing or hotkeys:
+    // Detect KDE primary display name (priority 1) via kscreen-doctor so the desktop widget sticks to it
+    Process {
+        id: primaryScreenDetector
+        command: ["kscreen-doctor", "-o"]
+        running: true
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const clean = (text || "").replace(/\x1b\[[0-9;]*m/g, "");
+                const lines = clean.split("\n");
+                let curName = "";
+                for (let i = 0; i < lines.length; i++) {
+                    const line = lines[i];
+                    const outMatch = /^Output:\s+\d+\s+(\S+)/.exec(line.trim());
+                    if (outMatch) {
+                        curName = outMatch[1];
+                    } else if (curName.length > 0 && /\bpriority\s+1\b/.test(line)) {
+                        root.primaryScreenName = curName;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // IPC for manual testing, desktop widget toggle, or hotkeys:
     //   quickshell ipc -c midikontrol-osd call osd test
+    //   quickshell ipc -c midikontrol-osd call osd toggleWidget
     IpcHandler {
         target: "osd"
         function test(): void {
@@ -732,6 +883,15 @@ ShellRoot {
             hideTimer.stop();
             root.osdVisible = false;
         }
+        function toggleWidget(): void {
+            root.desktopWidgetEnabled = !root.desktopWidgetEnabled;
+        }
+        function showWidget(): void {
+            root.desktopWidgetEnabled = true;
+        }
+        function hideWidget(): void {
+            root.desktopWidgetEnabled = false;
+        }
         function reloadTheme(): void {
             activeThemeWatcher.reload();
             if (themeJsonWatcher.path.length > 0) {
@@ -740,77 +900,17 @@ ShellRoot {
         }
     }
 
-    // Render in the lower area of EVERY connected screen (fullscreen transparent surface)
-    Variants {
-        model: Quickshell.screens
+    // Reusable 8-channel nanoKONTROL2 mixer card (used for both the transient OSD overlay and the desktop widget)
+    component MixerCard : Rectangle {
+        id: card
+        property bool isDesktopWidget: false
 
-        PanelWindow {
-            id: panel
-            required property var modelData
-            screen: modelData
-
-            visible: root.osdVisible || stage.opacity > 0.005
-
-            anchors {
-                top: true
-                bottom: true
-                left: true
-                right: true
-            }
-
-            WlrLayershell.layer: WlrLayer.Overlay
-            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-            WlrLayershell.namespace: "midikontrol-osd"
-            exclusionMode: ExclusionMode.Ignore
-            color: "transparent"
-
-            // Click-through across the whole transparent overlay
-            mask: Region {}
-
-            Item {
-                id: stage
-                anchors.fill: parent
-                opacity: root.osdVisible ? 1.0 : 0.0
-
-                Behavior on opacity {
-                    NumberAnimation {
-                        duration: root.osdVisible ? 110 : 380
-                        easing.type: Easing.OutCubic
-                    }
-                }
-
-                Rectangle {
-                    id: card
-
-                    width: Math.max(280, mainCol.implicitWidth + 32)
-                    height: mainCol.implicitHeight + 28
-
-                    // Horizontally centered, positioned neatly in the lower third
-                    x: Math.round((parent.width - width) / 2)
-                    y: Math.min(
-                        parent.height - height - 28,
-                        Math.round(parent.height * 0.72 - height / 2)
-                    ) + (root.osdVisible ? 0 : 10)
-
-                    Behavior on y {
-                        NumberAnimation {
-                            duration: root.osdVisible ? 130 : 380
-                            easing.type: Easing.OutCubic
-                        }
-                    }
-
-                    radius: 16
-                    color: root.bgColor
-                    border.width: 1
-                    border.color: root.borderColor
-
-                    scale: root.osdVisible ? 1.0 : 0.96
-                    Behavior on scale {
-                        NumberAnimation {
-                            duration: root.osdVisible ? 130 : 380
-                            easing.type: Easing.OutCubic
-                        }
-                    }
+        width: Math.max(280, mainCol.implicitWidth + 32)
+        height: mainCol.implicitHeight + 28
+        radius: 16
+        color: isDesktopWidget ? root.withAlpha(root.bgColor, 0.80) : root.bgColor
+        border.width: 1
+        border.color: root.borderColor
 
                     ColumnLayout {
                         id: mainCol
@@ -819,10 +919,10 @@ ShellRoot {
 
                         // Compact header banner shown for default-sink switch, live routing, or command trigger
                         Rectangle {
-                            visible: root.activeKind === "defaultsink"
+                            visible: !card.isDesktopWidget && (root.activeKind === "defaultsink"
                                 || root.activeKind === "routing_pick"
                                 || root.activeKind === "routing_applied"
-                                || (root.activeKind === "command" && root.activeLabel.length > 0)
+                                || (root.activeKind === "command" && root.activeLabel.length > 0))
                             Layout.fillWidth: true
                             Layout.preferredHeight: 30
                             radius: 9
@@ -897,11 +997,11 @@ ShellRoot {
                                     readonly property bool isAssigned: node !== null
                                     readonly property bool isOffline: !isAssigned && slot.mapping !== null && slot.mapping.type === "Sink"
                                     readonly property bool isDefault: isAssigned && Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
-                                    readonly property bool isRoutingSelected: isAssigned
+                                    readonly property bool isRoutingSelected: !card.isDesktopWidget && isAssigned
                                         && (root.activeKind === "routing_pick" || root.activeKind === "routing_applied")
                                         && root.nodeInTargetList(node.name, root.activeRouteTargets)
                                     readonly property bool isHighlighted: {
-                                        if (!isAssigned) return false;
+                                        if (card.isDesktopWidget || !isAssigned) return false;
                                         if (root.activeKind === "defaultsink") return isDefault;
                                         if (root.activeKind === "routing_pick" || root.activeKind === "routing_applied") {
                                             if (root.activeRouteTargets.length > 0) {
@@ -1185,7 +1285,7 @@ ShellRoot {
                                     readonly property bool isAssigned: node !== null
                                     readonly property bool isSource: isAssigned && !node.isSink
                                     readonly property bool isHighlighted: {
-                                        if (!isAssigned || !root.activeTarget) return false;
+                                        if (card.isDesktopWidget || !isAssigned || !root.activeTarget) return false;
                                         if (isSource) {
                                             if (root.activeKind !== "source") return false;
                                         } else {
@@ -1479,7 +1579,7 @@ ShellRoot {
 
                         // Fallback horizontal strip only if an unmapped source volume was triggered
                         Rectangle {
-                            visible: root.activeKind === "source" && !root.activeSourceInFaders && root.activeLabel.length > 0 && root.activePercent >= 0
+                            visible: !card.isDesktopWidget && root.activeKind === "source" && !root.activeSourceInFaders && root.activeLabel.length > 0 && root.activePercent >= 0
                             Layout.fillWidth: true
                             Layout.preferredHeight: 34
                             radius: 10
@@ -1537,6 +1637,109 @@ ShellRoot {
                                     color: root.accentColor
                                 }
                             }
+                        }
+                    }
+    }
+
+    // Persistent click-through desktop widget on the wallpaper of the primary monitor (bottom-left)
+    Variants {
+        model: (root.desktopWidgetEnabled && root.primaryScreen) ? [root.primaryScreen] : []
+
+        PanelWindow {
+            id: desktopWidgetWindow
+            required property var modelData
+            screen: modelData
+
+            visible: root.desktopWidgetEnabled
+
+            anchors {
+                bottom: true
+                left: true
+            }
+
+            WlrLayershell.layer: WlrLayer.Bottom
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+            WlrLayershell.namespace: "midikontrol-desktop-widget"
+            exclusionMode: ExclusionMode.Ignore
+            color: "transparent"
+
+            // Completely click-through across the desktop wallpaper
+            mask: Region {}
+
+            implicitWidth: widgetCard.width + 24
+            implicitHeight: widgetCard.height + 64
+
+            MixerCard {
+                id: widgetCard
+                isDesktopWidget: true
+                x: 24
+                y: 0
+            }
+        }
+    }
+
+    // Transient OSD overlay in the lower area of EVERY connected screen (above all windows)
+    Variants {
+        model: Quickshell.screens
+
+        PanelWindow {
+            id: panel
+            required property var modelData
+            screen: modelData
+
+            visible: root.osdVisible || stage.opacity > 0.005
+
+            anchors {
+                top: true
+                bottom: true
+                left: true
+                right: true
+            }
+
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+            WlrLayershell.namespace: "midikontrol-osd"
+            exclusionMode: ExclusionMode.Ignore
+            color: "transparent"
+
+            // Click-through across the whole transparent overlay
+            mask: Region {}
+
+            Item {
+                id: stage
+                anchors.fill: parent
+                opacity: root.osdVisible ? 1.0 : 0.0
+
+                Behavior on opacity {
+                    NumberAnimation {
+                        duration: root.osdVisible ? 110 : 380
+                        easing.type: Easing.OutCubic
+                    }
+                }
+
+                MixerCard {
+                    id: card
+                    isDesktopWidget: false
+
+                    // Horizontally centered, positioned neatly in the lower third
+                    x: Math.round((parent.width - width) / 2)
+                    y: Math.min(
+                        parent.height - height - 28,
+                        Math.round(parent.height * 0.72 - height / 2)
+                    ) + (root.osdVisible ? 0 : 10)
+
+                    Behavior on y {
+                        NumberAnimation {
+                            duration: root.osdVisible ? 130 : 380
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+
+                    scale: root.osdVisible ? 1.0 : 0.96
+                    Behavior on scale {
+                        NumberAnimation {
+                            duration: root.osdVisible ? 130 : 380
+                            easing.type: Easing.OutCubic
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod dbus;
+mod led_api;
 mod midi;
 mod osd;
 
@@ -19,6 +20,7 @@ use zbus::blocking::Connection;
 
 use config::{Config, Mapping, MediaAction};
 use dbus::{DbusClient, LoginManagerProxyBlocking};
+use led_api::{LedOverrides, SharedLedOverrides};
 use midi::{CC_STATUS_BYTE, midi_to_volume};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -109,7 +111,11 @@ fn connect_nanokontrol() -> (MidiInput, MidiOutput, MidiInputPort, MidiOutputPor
 
 /// Coalesces bursts of LED sync requests (e.g. from `pactl subscribe` or mute buttons)
 /// and queries `pactl` outside the MIDI output mutex.
-fn spawn_led_sync_worker(conn: SharedMidiOut, config: SharedConfig) -> Sender<()> {
+fn spawn_led_sync_worker(
+    conn: SharedMidiOut,
+    config: SharedConfig,
+    led_overrides: SharedLedOverrides,
+) -> Sender<()> {
     let (tx, rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     thread::spawn(move || {
         while rx.recv().is_ok() {
@@ -120,7 +126,10 @@ fn spawn_led_sync_worker(conn: SharedMidiOut, config: SharedConfig) -> Sender<()
                 Ok(guard) => guard.clone(),
                 Err(_) => continue,
             };
-            let states = midi::collect_led_states(&cfg_snapshot);
+            let states: Vec<(u8, bool)> = midi::collect_led_states(&cfg_snapshot)
+                .into_iter()
+                .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
+                .collect();
             if let Ok(mut guard) = conn.lock() {
                 midi::apply_led_states(&mut guard, &states);
             }
@@ -129,7 +138,11 @@ fn spawn_led_sync_worker(conn: SharedMidiOut, config: SharedConfig) -> Sender<()
     tx
 }
 
-fn spawn_sleep_monitor(conn: SharedMidiOut, config: SharedConfig) {
+fn spawn_sleep_monitor(
+    conn: SharedMidiOut,
+    config: SharedConfig,
+    led_overrides: SharedLedOverrides,
+) {
     thread::spawn(move || {
         let Ok(system_bus) = Connection::system() else {
             return;
@@ -151,17 +164,27 @@ fn spawn_sleep_monitor(conn: SharedMidiOut, config: SharedConfig) {
                     Err(_) => continue,
                 };
                 audio::sync_virtual_sinks(&cfg_snapshot.virtual_sinks);
-                let states = midi::collect_led_states(&cfg_snapshot);
+                let states: Vec<(u8, bool)> = midi::collect_led_states(&cfg_snapshot)
+                    .into_iter()
+                    .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
+                    .collect();
+                let override_states = led_overrides.current_led_states();
                 if let Ok(mut guard) = conn.lock() {
                     midi::flash_all_leds(&mut guard);
                     midi::apply_led_states(&mut guard, &states);
+                    midi::apply_led_states(&mut guard, &override_states);
                 }
             }
         }
     });
 }
 
-fn spawn_blink_monitor(conn: SharedMidiOut, config: SharedConfig, routing: SharedRouting) {
+fn spawn_blink_monitor(
+    conn: SharedMidiOut,
+    config: SharedConfig,
+    routing: SharedRouting,
+    led_overrides: SharedLedOverrides,
+) {
     thread::spawn(move || {
         let mut toggle = false;
         let mut updates = Vec::new();
@@ -194,7 +217,7 @@ fn spawn_blink_monitor(conn: SharedMidiOut, config: SharedConfig, routing: Share
 
                 updates.clear();
                 for (target, led_id, is_static) in &targets {
-                    if active_pick_led == Some(*led_id) {
+                    if active_pick_led == Some(*led_id) || led_overrides.is_overridden(*led_id) {
                         continue;
                     }
                     let on = if audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target) {
@@ -620,6 +643,7 @@ fn handle_midi_cc(
     config: &SharedConfig,
     last_self_save: &SharedSaveStamp,
     routing: &SharedRouting,
+    led_overrides: &SharedLedOverrides,
     conn: &SharedMidiOut,
     dbus_client: &DbusClient,
     last_vols: &mut HashMap<u8, i32>,
@@ -789,6 +813,7 @@ fn handle_midi_cc(
                 if release_target
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
+                    && !led_overrides.is_overridden(id)
                     && let Ok(mut guard) = conn.lock()
                 {
                     midi::set_led(&mut guard, id, true);
@@ -802,9 +827,11 @@ fn handle_midi_cc(
                 && !rel.trim().is_empty()
             {
                 spawn_shell_command(rel);
-                let is_static = config.read().ok().is_some_and(|cfg| cfg.is_static_led(id));
-                if let Ok(mut guard) = conn.lock() {
-                    midi::set_led(&mut guard, id, is_static);
+                if !led_overrides.is_overridden(id) {
+                    let is_static = config.read().ok().is_some_and(|cfg| cfg.is_static_led(id));
+                    if let Ok(mut guard) = conn.lock() {
+                        midi::set_led(&mut guard, id, is_static);
+                    }
                 }
             }
         }
@@ -812,7 +839,42 @@ fn handle_midi_cc(
     }
 }
 
+fn print_main_help() {
+    println!(
+        "\
+MidiKontrol-Rust v{}
+
+Verwendung:
+  midikontrol-rust                     Daemon starten (Standard)
+  midikontrol-rust led <BEFEHL> ...    Externe LED-Steuerung (CLI-Client)
+  midikontrol-rust --version           Version anzeigen
+  midikontrol-rust --help              Diese Hilfe anzeigen
+
+Für LED-Beispiele: midikontrol-rust led --help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        return match first {
+            "led" => led_api::run_led_cli(&args[1..]),
+            "-h" | "--help" | "help" => {
+                print_main_help();
+                Ok(())
+            }
+            "-V" | "--version" => {
+                println!("midikontrol-rust {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+            other => Err(format!(
+                "Unbekannter Befehl '{other}'. Nutze 'midikontrol-rust --help'."
+            )
+            .into()),
+        };
+    }
+
     println!("Starte MidiKontrol-Rust v{}...", env!("CARGO_PKG_VERSION"));
     osd::ensure_trigger_file();
 
@@ -825,6 +887,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let config: SharedConfig = Arc::new(RwLock::new(initial_config));
     let routing: SharedRouting = Arc::new(Mutex::new(RoutingState::default()));
+    let led_overrides: SharedLedOverrides = Arc::new(LedOverrides::new());
     let last_self_save: SharedSaveStamp = Arc::new(Mutex::new(None));
 
     let dbus_client = match DbusClient::new() {
@@ -848,13 +911,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let sync_tx = spawn_led_sync_worker(Arc::clone(&shared_conn), Arc::clone(&config));
+    let sync_tx = spawn_led_sync_worker(
+        Arc::clone(&shared_conn),
+        Arc::clone(&config),
+        Arc::clone(&led_overrides),
+    );
+    led_api::spawn_api_server(
+        Arc::clone(&led_overrides),
+        Arc::clone(&shared_conn),
+        Arc::clone(&config),
+        sync_tx.clone(),
+    );
     spawn_blink_monitor(
         Arc::clone(&shared_conn),
         Arc::clone(&config),
         Arc::clone(&routing),
+        Arc::clone(&led_overrides),
     );
-    spawn_sleep_monitor(Arc::clone(&shared_conn), Arc::clone(&config));
+    spawn_sleep_monitor(
+        Arc::clone(&shared_conn),
+        Arc::clone(&config),
+        Arc::clone(&led_overrides),
+    );
     spawn_pulse_monitor(sync_tx.clone(), Arc::clone(&config));
     spawn_config_watcher(
         Arc::clone(&config),
@@ -866,6 +944,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let loop_config = Arc::clone(&config);
     let loop_save = Arc::clone(&last_self_save);
     let loop_routing = Arc::clone(&routing);
+    let loop_overrides = Arc::clone(&led_overrides);
     let loop_conn = Arc::clone(&shared_conn);
     let loop_dbus = Arc::clone(&dbus_client);
 
@@ -882,6 +961,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &loop_config,
                 &loop_save,
                 &loop_routing,
+                &loop_overrides,
                 &loop_conn,
                 &loop_dbus,
                 &mut last_vols,

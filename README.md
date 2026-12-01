@@ -20,6 +20,7 @@ MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nan
   - **Mute Sync:** LEDs reflect the current mute status of virtual sinks, hardware sinks, and sources.
   - **Static LEDs:** Keeps specific buttons illuminated for visibility.
   - **Activity, Hold & Routing Blinking:** LEDs blink when audio is actively playing through a mapped virtual sink, light up while holding a Push-to-Talk `Command` button (`release_target`), and fast-blink during S-button routing-pick mode.
+  - **External LED Control API & CLI:** Control any nanoKONTROL2 LED from external applications or scripts (e.g. Voxtype recording hooks, OBS, Discord) via `$XDG_RUNTIME_DIR/midikontrol/control.sock` or the built-in `midikontrol-rust led` CLI (`on`, `off`, `blink`, `clear`, `clear-all`, `status`, `list`) with priority override, configurable blink interval, and optional TTL safety timeout.
   - **Startup Animation:** A randomized LED flash sequence on startup and wake from sleep.
 - **Quickshell nanoKONTROL2 OSD:**
   - Mirrors the physical layout of the KORG nanoKONTROL2 in the lower third of **every connected monitor**:
@@ -109,6 +110,40 @@ python3 config_gui.py
 ```
 
 It displays the physical layout of the KORG nanoKONTROL2, provides a **Virtual Sinks Manager** (create/edit/delete virtual channels, dynamic vs. fixed A1/A2 routing, optional auto-routing apps), a MIDI learn mode, and can save and restart `midicontrol.service` directly.
+
+## External LED Control API
+
+While running, `midikontrol-rust` exposes a local Unix domain socket at `$XDG_RUNTIME_DIR/midikontrol/control.sock` so external tools can temporarily override any LED on the KORG nanoKONTROL2 (taking priority over `static_leds`, mute sync, and activity blinking until cleared or expired).
+
+### Built-in CLI
+
+```bash
+# Fast-blink the Record LED (with 65s safety timeout)
+midikontrol-rust led blink rec --interval 120 --ttl 65000
+
+# Turn an LED solid on or off (by name or MIDI CC ID)
+midikontrol-rust led on play
+midikontrol-rust led off 45
+
+# Restore normal LED state
+midikontrol-rust led clear rec
+midikontrol-rust led clear-all
+
+# Inspect active overrides or list all LED names/CC IDs
+midikontrol-rust led status [--json]
+midikontrol-rust led list
+```
+
+### Direct Socket JSON Protocol
+
+Send a single newline-terminated JSON object to `$XDG_RUNTIME_DIR/midikontrol/control.sock`:
+
+```json
+{"cmd": "set", "led": "rec", "mode": "blink", "interval_ms": 120, "ttl_ms": 65000}
+{"cmd": "clear", "led": "rec"}
+{"cmd": "clear_all"}
+{"cmd": "status"}
+```
 
 ## Quickshell OSD
 
