@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use midir::{MidiInput, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
 use zbus::blocking::Connection;
 
-use config::{Config, Mapping, MediaAction};
+use config::{Config, Mapping, MediaAction, SoloTarget};
 use dbus::{DbusClient, LoginManagerProxyBlocking};
 use led_api::{LedOverrides, SharedLedOverrides};
 use midi::{CC_STATUS_BYTE, midi_to_volume};
@@ -43,7 +43,7 @@ type SharedSaveStamp = Arc<Mutex<Option<Instant>>>;
 struct RoutingPick {
     id: u64,
     solo_cc: u8,
-    virtual_sink: String,
+    target: SoloTarget,
     label: String,
     expires_at: Instant,
 }
@@ -52,7 +52,7 @@ struct RoutingPick {
 struct SoloPress {
     id: u64,
     cc: u8,
-    virtual_sink: String,
+    target: SoloTarget,
     label: String,
     long_press_handled: bool,
 }
@@ -164,6 +164,7 @@ fn spawn_sleep_monitor(
                     Err(_) => continue,
                 };
                 audio::sync_virtual_sinks(&cfg_snapshot.virtual_sinks);
+                audio::sync_monitor_bus(cfg_snapshot.has_monitor_mappings());
                 let states: Vec<(u8, bool)> = midi::collect_led_states(&cfg_snapshot)
                     .into_iter()
                     .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
@@ -191,7 +192,12 @@ fn spawn_blink_monitor(
 
         loop {
             toggle = !toggle;
-            let targets: Vec<(String, u8, bool)> = config
+            enum BlinkKind {
+                VirtualSink,
+                MonitorBus,
+            }
+
+            let targets: Vec<(BlinkKind, String, u8, bool)> = config
                 .read()
                 .ok()
                 .filter(|cfg| cfg.enable_blinking && cfg.has_blink_mappings())
@@ -202,7 +208,22 @@ fn spawn_blink_monitor(
                             Mapping::VirtualSink {
                                 target,
                                 blink_led: Some(led_id),
-                            } => Some((target.clone(), *led_id, cfg.is_static_led(*led_id))),
+                            } => Some((
+                                BlinkKind::VirtualSink,
+                                target.clone(),
+                                *led_id,
+                                cfg.is_static_led(*led_id),
+                            )),
+                            Mapping::MonitorVolume {
+                                target,
+                                blink_led: Some(led_id),
+                                ..
+                            } => Some((
+                                BlinkKind::MonitorBus,
+                                target.clone(),
+                                *led_id,
+                                cfg.is_static_led(*led_id),
+                            )),
                             _ => None,
                         })
                         .collect()
@@ -210,21 +231,34 @@ fn spawn_blink_monitor(
                 .unwrap_or_default();
 
             if !targets.is_empty() {
+                let has_vs = targets
+                    .iter()
+                    .any(|(kind, _, _, _)| matches!(kind, BlinkKind::VirtualSink));
                 // Fetch sink-inputs and sink IDs once per tick outside the MIDI output mutex
-                let inputs = audio::get_sink_inputs();
-                let sink_ids = audio::get_sink_id_map();
+                let inputs = if has_vs {
+                    audio::get_sink_inputs()
+                } else {
+                    Vec::new()
+                };
+                let sink_ids = if has_vs {
+                    audio::get_sink_id_map()
+                } else {
+                    HashMap::new()
+                };
                 let active_pick_led = routing.lock().ok().and_then(|r| r.active_pick_led());
 
                 updates.clear();
-                for (target, led_id, is_static) in &targets {
+                for (kind, target, led_id, is_static) in &targets {
                     if active_pick_led == Some(*led_id) || led_overrides.is_overridden(*led_id) {
                         continue;
                     }
-                    let on = if audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target) {
-                        toggle
-                    } else {
-                        *is_static
+                    let is_active = match kind {
+                        BlinkKind::VirtualSink => {
+                            audio::is_virtual_sink_emitting_audio(&inputs, &sink_ids, target)
+                        }
+                        BlinkKind::MonitorBus => audio::is_source_monitored(target),
                     };
+                    let on = if is_active { toggle } else { *is_static };
                     updates.push((*led_id, on));
                 }
 
@@ -282,10 +316,14 @@ fn spawn_config_watcher(
                         new_cfg.mappings.len()
                     );
                     let vs_clone = new_cfg.virtual_sinks.clone();
+                    let monitors_clone = new_cfg.configured_source_monitors();
+                    let has_monitors = new_cfg.has_monitor_mappings();
                     if let Ok(mut guard) = config.write() {
                         *guard = new_cfg;
                     }
                     audio::sync_virtual_sinks(&vs_clone);
+                    audio::sync_monitor_bus(has_monitors);
+                    audio::sync_active_source_monitors(&monitors_clone, &vs_clone);
                     let _ = sync_tx.send(());
                 }
                 Err(err) => {
@@ -322,6 +360,10 @@ fn spawn_pulse_monitor(sync_tx: Sender<()>, config: SharedConfig) {
                             && let Ok(guard) = config.read()
                         {
                             audio::reroute_dynamic_loopbacks_to_default(&guard.virtual_sinks);
+                            audio::sync_active_source_monitors(
+                                &guard.configured_source_monitors(),
+                                &guard.virtual_sinks,
+                            );
                         }
                         if line.contains("sink-input")
                             && (line.contains("new") || line.contains("change"))
@@ -348,70 +390,117 @@ fn save_config_recorded(cfg: &Config, last_self_save: &SharedSaveStamp) {
     }
 }
 
-fn apply_virtual_sink_routing(
+fn apply_solo_routing_reset(
     config: &SharedConfig,
     last_self_save: &SharedSaveStamp,
-    virtual_sink: &str,
+    target: &SoloTarget,
     label: &str,
-    outputs: Vec<String>,
     sync_tx: &Sender<()>,
 ) {
-    let updated = {
-        let Ok(mut guard) = config.write() else {
-            return;
-        };
-        if !guard.set_virtual_sink_outputs(virtual_sink, outputs.clone()) {
-            return;
-        }
-        save_config_recorded(&guard, last_self_save);
-        let vs = guard
-            .virtual_sinks
-            .iter()
-            .find(|v| v.name == virtual_sink)
-            .cloned();
-        let all_vs = guard.virtual_sinks.clone();
-        (vs, all_vs)
-    };
+    match target {
+        SoloTarget::VirtualSink(virtual_sink) => {
+            let updated = {
+                let Ok(mut guard) = config.write() else {
+                    return;
+                };
+                if !guard.set_virtual_sink_outputs(virtual_sink, Vec::new()) {
+                    return;
+                }
+                save_config_recorded(&guard, last_self_save);
+                let vs = guard
+                    .virtual_sinks
+                    .iter()
+                    .find(|v| v.name == *virtual_sink)
+                    .cloned();
+                let all_vs = guard.virtual_sinks.clone();
+                (vs, all_vs)
+            };
 
-    if let (Some(vs), all_vs) = updated {
-        audio::update_virtual_sink_routing(&vs, &all_vs);
+            if let (Some(vs), all_vs) = updated {
+                audio::update_virtual_sink_routing(&vs, &all_vs);
+            }
+            osd::trigger_routing_applied(virtual_sink, label, &[]);
+            let _ = sync_tx.send(());
+        }
+        SoloTarget::MonitorBus(bus_name) => {
+            let updated = {
+                let Ok(mut guard) = config.write() else {
+                    return;
+                };
+                if !guard.set_monitor_sink(None) {
+                    return;
+                }
+                save_config_recorded(&guard, last_self_save);
+                (
+                    guard.configured_source_monitors(),
+                    guard.virtual_sinks.clone(),
+                )
+            };
+
+            audio::sync_active_source_monitors(&updated.0, &updated.1);
+            osd::trigger_routing_applied(bus_name, label, &[]);
+            let _ = sync_tx.send(());
+        }
     }
-    osd::trigger_routing_applied(virtual_sink, label, &outputs);
-    let _ = sync_tx.send(());
 }
 
-fn toggle_virtual_sink_routing(
+fn toggle_solo_routing(
     config: &SharedConfig,
     last_self_save: &SharedSaveStamp,
-    virtual_sink: &str,
+    target: &SoloTarget,
     label: &str,
     output_sink: &str,
     sync_tx: &Sender<()>,
 ) {
-    let updated = {
-        let Ok(mut guard) = config.write() else {
-            return;
-        };
-        let Some(new_outputs) = guard.toggle_virtual_sink_output(virtual_sink, output_sink) else {
-            return;
-        };
-        save_config_recorded(&guard, last_self_save);
-        let vs = guard
-            .virtual_sinks
-            .iter()
-            .find(|v| v.name == virtual_sink)
-            .cloned();
-        let all_vs = guard.virtual_sinks.clone();
-        (vs, all_vs, new_outputs)
-    };
+    #[allow(clippy::cast_possible_truncation)]
+    let timeout_ms = ROUTING_PICK_TIMEOUT.as_millis() as u32;
 
-    if let (Some(vs), all_vs, new_outputs) = updated {
-        audio::update_virtual_sink_routing(&vs, &all_vs);
-        #[allow(clippy::cast_possible_truncation)]
-        let timeout_ms = ROUTING_PICK_TIMEOUT.as_millis() as u32;
-        osd::trigger_routing_pick(virtual_sink, label, &new_outputs, timeout_ms);
+    match target {
+        SoloTarget::VirtualSink(virtual_sink) => {
+            let updated = {
+                let Ok(mut guard) = config.write() else {
+                    return;
+                };
+                let Some(new_outputs) = guard.toggle_virtual_sink_output(virtual_sink, output_sink) else {
+                    return;
+                };
+                save_config_recorded(&guard, last_self_save);
+                let vs = guard
+                    .virtual_sinks
+                    .iter()
+                    .find(|v| v.name == *virtual_sink)
+                    .cloned();
+                let all_vs = guard.virtual_sinks.clone();
+                (vs, all_vs, new_outputs)
+            };
+
+            if let (Some(vs), all_vs, new_outputs) = updated {
+                audio::update_virtual_sink_routing(&vs, &all_vs);
+                osd::trigger_routing_pick(virtual_sink, label, &new_outputs, timeout_ms);
+            }
+            let _ = sync_tx.send(());
+        }
+        SoloTarget::MonitorBus(bus_name) => {
+            let updated = {
+                let Ok(mut guard) = config.write() else {
+                    return;
+                };
+                let Some(new_outputs) = guard.toggle_monitor_sink(output_sink) else {
+                    return;
+                };
+                save_config_recorded(&guard, last_self_save);
+                (
+                    guard.configured_source_monitors(),
+                    guard.virtual_sinks.clone(),
+                    new_outputs,
+                )
+            };
+
+            audio::sync_active_source_monitors(&updated.0, &updated.1);
+            osd::trigger_routing_pick(bus_name, label, &updated.2, timeout_ms);
+            let _ = sync_tx.send(());
+        }
     }
-    let _ = sync_tx.send(());
 }
 
 fn reset_all_virtual_sinks_to_default(
@@ -486,16 +575,23 @@ fn handle_solo_button(
     sync_tx: &Sender<()>,
 ) -> bool {
     let target_info = config.read().ok().and_then(|cfg| {
-        cfg.virtual_sink_for_solo_cc(id).map(|name| {
-            (
-                name.to_string(),
+        let solo_target = cfg.solo_target_for_cc(id)?;
+        let (target_name, label, outputs) = match &solo_target {
+            SoloTarget::VirtualSink(name) => (
+                name.clone(),
                 cfg.virtual_sink_label(name).to_string(),
                 cfg.virtual_sink_outputs(name),
-            )
-        })
+            ),
+            SoloTarget::MonitorBus(name) => (
+                name.clone(),
+                cfg.monitor_volume_label(name),
+                cfg.primary_monitor_outputs(),
+            ),
+        };
+        Some((solo_target, target_name, label, outputs))
     });
 
-    let Some((virtual_sink, label, current_outputs)) = target_info else {
+    let Some((solo_target, target_name, label, current_outputs)) = target_info else {
         return false;
     };
 
@@ -508,14 +604,14 @@ fn handle_solo_button(
             state.pressed_solo = Some(SoloPress {
                 id: pid,
                 cc: id,
-                virtual_sink: virtual_sink.clone(),
+                target: solo_target,
                 label: label.clone(),
                 long_press_handled: false,
             });
             pid
         };
 
-        // Long press (>= 600ms) resets the virtual sink back to dynamic default routing (STD)
+        // Long press (>= 600ms) resets routing back to dynamic default (STD)
         let cfg_clone = Arc::clone(config);
         let save_clone = Arc::clone(last_self_save);
         let routing_clone = Arc::clone(routing);
@@ -531,7 +627,7 @@ fn handle_solo_button(
                     && !press.long_press_handled
                 {
                     press.long_press_handled = true;
-                    Some((press.virtual_sink.clone(), press.label.clone()))
+                    Some((press.target.clone(), press.label.clone()))
                 } else {
                     None
                 };
@@ -541,13 +637,12 @@ fn handle_solo_button(
                 result
             };
 
-            if let Some((vs_name, vs_label)) = triggered {
-                apply_virtual_sink_routing(
+            if let Some((target, target_label)) = triggered {
+                apply_solo_routing_reset(
                     &cfg_clone,
                     &save_clone,
-                    &vs_name,
-                    &vs_label,
-                    Vec::new(),
+                    &target,
+                    &target_label,
                     &sync_clone,
                 );
             }
@@ -581,7 +676,7 @@ fn handle_solo_button(
                 state.active_pick = Some(RoutingPick {
                     id: pick_id,
                     solo_cc: id,
-                    virtual_sink: press.virtual_sink,
+                    target: press.target,
                     label: press.label,
                     expires_at: Instant::now() + ROUTING_PICK_TIMEOUT,
                 });
@@ -592,13 +687,13 @@ fn handle_solo_button(
         match action {
             ReleaseAction::None => {}
             ReleaseAction::Finish => {
-                osd::trigger_routing_applied(&virtual_sink, &label, &current_outputs);
+                osd::trigger_routing_applied(&target_name, &label, &current_outputs);
                 let _ = sync_tx.send(());
             }
             ReleaseAction::StartPick(pick_id) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let timeout_ms = ROUTING_PICK_TIMEOUT.as_millis() as u32;
-                osd::trigger_routing_pick(&virtual_sink, &label, &current_outputs, timeout_ms);
+                osd::trigger_routing_pick(&target_name, &label, &current_outputs, timeout_ms);
                 spawn_routing_blink(
                     Arc::clone(conn),
                     Arc::clone(routing),
@@ -720,10 +815,10 @@ fn handle_midi_cc(
                 let sync_clone = sync_tx.clone();
                 let target_clone = target.clone();
                 thread::spawn(move || {
-                    toggle_virtual_sink_routing(
+                    toggle_solo_routing(
                         &cfg_clone,
                         &save_clone,
-                        &pick.virtual_sink,
+                        &pick.target,
                         &pick.label,
                         &target_clone,
                         &sync_clone,
@@ -756,6 +851,13 @@ fn handle_midi_cc(
                 osd::trigger_source(&target, vol);
             }
         }
+        Mapping::MonitorVolume { target, label, .. } => {
+            let vol = midi_to_volume(value);
+            if volume_changed(last_vols, id, vol) {
+                audio::set_device_volume(false, &target, vol);
+                osd::trigger_virtual_sink(&target, label.as_deref().unwrap_or("Monitor"), vol);
+            }
+        }
         Mapping::MuteSink { target } if value > 0 => {
             audio::toggle_device_mute(false, &target);
             osd::trigger_sink(&target, -1);
@@ -774,6 +876,30 @@ fn handle_midi_cc(
             audio::toggle_device_mute(true, &target);
             let muted = audio::is_device_muted(true, &target);
             osd::trigger_source_mute(&target, muted);
+            let _ = sync_tx.send(());
+        }
+        Mapping::MonitorSource {
+            target,
+            monitor_sink,
+            label,
+        } if value > 0 => {
+            let virtual_sinks = config
+                .read()
+                .map(|g| g.virtual_sinks.clone())
+                .unwrap_or_default();
+            let active =
+                audio::toggle_source_monitor(&target, monitor_sink.as_deref(), &virtual_sinks);
+            if !led_overrides.is_overridden(id)
+                && let Ok(mut guard) = conn.lock()
+            {
+                midi::set_led(&mut guard, id, midi::monitor_led_state(id, active));
+            }
+            osd::trigger_source_monitor(
+                &target,
+                label.as_deref().unwrap_or(""),
+                monitor_sink.as_deref(),
+                active,
+            );
             let _ = sync_tx.send(());
         }
         Mapping::Media { .. } if value > 0 => {
@@ -884,6 +1010,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         initial_config.virtual_sinks.len()
     );
     audio::sync_virtual_sinks(&initial_config.virtual_sinks);
+    audio::sync_monitor_bus(initial_config.has_monitor_mappings());
 
     let config: SharedConfig = Arc::new(RwLock::new(initial_config));
     let routing: SharedRouting = Arc::new(Mutex::new(RoutingState::default()));

@@ -89,6 +89,18 @@ impl VirtualSinkConfig {
     }
 }
 
+pub const DEFAULT_MONITOR_BUS_SINK: &str = "mk_monitor";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoloTarget {
+    VirtualSink(String),
+    MonitorBus(String),
+}
+
+fn default_monitor_bus_sink() -> String {
+    DEFAULT_MONITOR_BUS_SINK.to_string()
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Mapping {
@@ -115,6 +127,21 @@ pub enum Mapping {
     },
     MuteSource {
         target: String,
+    },
+    MonitorSource {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor_sink: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    MonitorVolume {
+        #[serde(default = "default_monitor_bus_sink")]
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blink_led: Option<u8>,
     },
     Media {
         target: String,
@@ -248,6 +275,7 @@ impl Config {
 
     /// Map a nanoKONTROL2 Solo (S) button (CC 32..=39) to the `VirtualSink` on the corresponding
     /// channel fader (CC 0..=7), unless the S button has an explicit mapping of its own.
+    #[cfg(test)]
     #[must_use]
     pub fn virtual_sink_for_solo_cc(&self, cc: u8) -> Option<&str> {
         if !(32..=39).contains(&cc) || self.mappings.contains_key(&cc) {
@@ -260,6 +288,74 @@ impl Config {
         }
     }
 
+    /// Map a nanoKONTROL2 Solo (S) button (CC 32..=39) to either a `VirtualSink` or a `MonitorVolume`
+    /// bus on the corresponding channel fader (CC 0..=7), unless the S button has an explicit mapping.
+    #[must_use]
+    pub fn solo_target_for_cc(&self, cc: u8) -> Option<SoloTarget> {
+        if !(32..=39).contains(&cc) || self.mappings.contains_key(&cc) {
+            return None;
+        }
+        let fader_cc = cc - 32;
+        match self.mappings.get(&fader_cc) {
+            Some(Mapping::VirtualSink { target, .. }) => Some(SoloTarget::VirtualSink(target.clone())),
+            Some(Mapping::MonitorVolume { target, .. }) => Some(SoloTarget::MonitorBus(target.clone())),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn monitor_volume_label(&self, target: &str) -> String {
+        self.mappings
+            .values()
+            .find_map(|m| match m {
+                Mapping::MonitorVolume {
+                    target: t,
+                    label: Some(lbl),
+                    ..
+                } if t == target && !lbl.trim().is_empty() => Some(lbl.trim().to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Monitor".to_string())
+    }
+
+    #[must_use]
+    pub fn primary_monitor_outputs(&self) -> Vec<String> {
+        self.mappings
+            .values()
+            .find_map(|m| match m {
+                Mapping::MonitorSource {
+                    monitor_sink: Some(sink),
+                    ..
+                } if !sink.trim().is_empty() => Some(vec![sink.clone()]),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_monitor_sink(&mut self, sink: Option<String>) -> bool {
+        let mut updated = false;
+        for mapping in self.mappings.values_mut() {
+            if let Mapping::MonitorSource { monitor_sink, .. } = mapping {
+                *monitor_sink = sink.clone();
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    pub fn toggle_monitor_sink(&mut self, output_sink: &str) -> Option<Vec<String>> {
+        let current = self.primary_monitor_outputs();
+        let next = if current.first().map(String::as_str) == Some(output_sink) {
+            None
+        } else {
+            Some(output_sink.to_string())
+        };
+        if !self.set_monitor_sink(next.clone()) {
+            return None;
+        }
+        Some(next.into_iter().collect())
+    }
+
     #[must_use]
     pub fn is_static_led(&self, led_id: u8) -> bool {
         self.static_leds.contains(&led_id)
@@ -267,9 +363,18 @@ impl Config {
 
     #[must_use]
     pub fn has_blink_mappings(&self) -> bool {
-        self.mappings
-            .values()
-            .any(|m| matches!(m, Mapping::VirtualSink { blink_led: Some(_), .. }))
+        self.mappings.values().any(|m| {
+            matches!(
+                m,
+                Mapping::VirtualSink {
+                    blink_led: Some(_),
+                    ..
+                } | Mapping::MonitorVolume {
+                    blink_led: Some(_),
+                    ..
+                }
+            )
+        })
     }
 
     #[must_use]
@@ -298,6 +403,31 @@ impl Config {
             .iter()
             .find(|vs| vs.name == name)
             .map_or(name, |vs| vs.label.as_str())
+    }
+
+    #[must_use]
+    pub fn configured_source_monitors(&self) -> Vec<(String, Option<String>)> {
+        self.mappings
+            .values()
+            .filter_map(|m| match m {
+                Mapping::MonitorSource {
+                    target,
+                    monitor_sink,
+                    ..
+                } => Some((target.clone(), monitor_sink.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn has_monitor_mappings(&self) -> bool {
+        self.mappings.values().any(|m| {
+            matches!(
+                m,
+                Mapping::MonitorSource { .. } | Mapping::MonitorVolume { .. }
+            )
+        })
     }
 }
 
@@ -415,6 +545,64 @@ mod tests {
     }
 
     #[test]
+    fn test_monitor_source_mapping() {
+        let json = r#"{
+            "mappings": {
+                "64": {
+                    "type": "MonitorSource",
+                    "target": "easyeffects_source",
+                    "monitor_sink": "alsa_output.usb-Burr-Brown_from_TI_USB_audio_CODEC-00.analog-stereo",
+                    "label": "Mikrofon"
+                },
+                "65": {
+                    "type": "MonitorSource",
+                    "target": "alsa_input.usb"
+                }
+            }
+        }"#;
+
+        let cfg: Config = serde_json::from_str(json).expect("Failed to parse monitor mappings");
+        assert_eq!(
+            cfg.mappings.get(&64),
+            Some(&Mapping::MonitorSource {
+                target: "easyeffects_source".to_string(),
+                monitor_sink: Some(
+                    "alsa_output.usb-Burr-Brown_from_TI_USB_audio_CODEC-00.analog-stereo"
+                        .to_string()
+                ),
+                label: Some("Mikrofon".to_string()),
+            })
+        );
+        assert_eq!(
+            cfg.mappings.get(&65),
+            Some(&Mapping::MonitorSource {
+                target: "alsa_input.usb".to_string(),
+                monitor_sink: None,
+                label: None,
+            })
+        );
+        assert!(cfg.has_monitor_mappings());
+
+        let vol_json = r#"{
+            "mappings": {
+                "1": { "type": "MonitorVolume", "label": "Monitor", "blink_led": 33 }
+            }
+        }"#;
+        let vol_cfg: Config =
+            serde_json::from_str(vol_json).expect("Failed to parse MonitorVolume mapping");
+        assert_eq!(
+            vol_cfg.mappings.get(&1),
+            Some(&Mapping::MonitorVolume {
+                target: DEFAULT_MONITOR_BUS_SINK.to_string(),
+                label: Some("Monitor".to_string()),
+                blink_led: Some(33),
+            })
+        );
+        assert!(vol_cfg.has_monitor_mappings());
+        assert!(vol_cfg.has_blink_mappings());
+    }
+
+    #[test]
     fn test_load_repo_config_json() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.json");
         let mut cfg = Config::load_from_path(&path).expect("Repository config.json should deserialize");
@@ -423,6 +611,20 @@ mod tests {
         assert_eq!(cfg.virtual_sink_for_solo_cc(38), Some("mk_musik"));
         assert_eq!(cfg.virtual_sink_for_solo_cc(39), Some("mk_browser"));
         assert_eq!(cfg.virtual_sink_for_solo_cc(32), None); // Ch 1 is Source, not VirtualSink
+        assert_eq!(
+            cfg.solo_target_for_cc(33),
+            Some(SoloTarget::MonitorBus("mk_monitor".to_string()))
+        );
+        assert_eq!(
+            cfg.toggle_monitor_sink("alsa_output.pci-0000_0d_00.4.analog-stereo"),
+            Some(vec![
+                "alsa_output.pci-0000_0d_00.4.analog-stereo".to_string()
+            ])
+        );
+        assert_eq!(
+            cfg.toggle_monitor_sink("alsa_output.pci-0000_0d_00.4.analog-stereo"),
+            Some(Vec::new())
+        );
         assert!(cfg.set_virtual_sink_outputs("mk_musik", vec!["alsa_output.test".to_string()]));
         assert_eq!(
             cfg.virtual_sinks.iter().find(|v| v.name == "mk_musik").unwrap().outputs,

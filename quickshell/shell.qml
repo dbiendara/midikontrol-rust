@@ -78,6 +78,7 @@ ShellRoot {
     property string activeLabel: ""
     property var activeRouteTargets: []
     property int activePercent: -1
+    property bool activeMonitor: false
     property bool _triggerInitialized: false
     property double _lastTriggerTs: 0
     property int _lastDefaultSinkId: -1
@@ -97,6 +98,8 @@ ShellRoot {
     property var configuredHardwareOrder: []
     property var configuredFaderOrder: []
     property var configuredSourceTargets: []
+    property var configuredMonitorTargets: []
+    property string primaryMonitorSink: ""
     property var virtualSinkMeta: ({})
     property var customLabels: ({})
     property var rawMappings: ({})
@@ -186,14 +189,17 @@ ShellRoot {
             const hwEntries = [];
             const faderEntries = [];
             const sourceTargets = [];
+            const monitorTargets = [];
+            let firstMonitorSink = "";
             const labelsMap = {};
             if (cfg.mappings) {
                 const keys = Object.keys(cfg.mappings);
                 for (let i = 0; i < keys.length; i++) {
                     const cc = parseInt(keys[i], 10);
                     const mapping = cfg.mappings[keys[i]];
-                    if (!mapping || !mapping.target) continue;
-                    const targetStr = String(mapping.target);
+                    if (!mapping) continue;
+                    const targetStr = mapping.target ? String(mapping.target) : (mapping.type === "MonitorVolume" ? "mk_monitor" : "");
+                    if (!targetStr) continue;
                     const entry = { cc: isNaN(cc) ? 9999 : cc, target: targetStr };
                     if (mapping.label && String(mapping.label).trim().length > 0) {
                         labelsMap[targetStr] = String(mapping.label).trim();
@@ -202,6 +208,18 @@ ShellRoot {
                         hwEntries.push(entry);
                     } else if (mapping.type === "VirtualSink") {
                         faderEntries.push(entry);
+                    } else if (mapping.type === "MonitorVolume") {
+                        faderEntries.push(entry);
+                        if (monitorTargets.indexOf(targetStr) === -1) {
+                            monitorTargets.push(targetStr);
+                        }
+                        if (!labelsMap[targetStr]) {
+                            labelsMap[targetStr] = "Monitor";
+                        }
+                    } else if (mapping.type === "MonitorSource") {
+                        if (firstMonitorSink.length === 0 && mapping.monitor_sink && String(mapping.monitor_sink).trim().length > 0) {
+                            firstMonitorSink = String(mapping.monitor_sink).trim();
+                        }
                     } else if (mapping.type === "Source") {
                         faderEntries.push(entry);
                         if (sourceTargets.indexOf(targetStr) === -1) {
@@ -233,6 +251,8 @@ ShellRoot {
             root.configuredHardwareOrder = hwOrdered;
             root.configuredFaderOrder = faderOrdered;
             root.configuredSourceTargets = sourceTargets;
+            root.configuredMonitorTargets = monitorTargets;
+            root.primaryMonitorSink = firstMonitorSink;
             root.configRevision += 1;
         } catch (e) {
             console.warn("midikontrol-osd: failed to parse config.json:", e);
@@ -396,10 +416,10 @@ ShellRoot {
             }
             const name = node.name || "";
             const nameLower = name.toLowerCase();
-            if (nameLower.indexOf("easyeffects") !== -1 || nameLower === "stereo_to_5.1") {
+            if (nameLower.indexOf("easyeffects") !== -1 || nameLower === "stereo_to_5.1" || nameLower === "mk_monitor") {
                 continue;
             }
-            if (root.isVirtualSinkName(name)) {
+            if (root.isVirtualSinkName(name) || root.configuredMonitorTargets.indexOf(name) !== -1) {
                 continue;
             }
             result.push(node);
@@ -507,17 +527,18 @@ ShellRoot {
             const cc = ch;
             const mapping = root.rawMappings ? (root.rawMappings[String(cc)] || null) : null;
             let matchedNode = null;
-            if (mapping && mapping.target) {
-                if (mapping.type === "VirtualSink") {
+            if (mapping) {
+                const effTarget = mapping.target ? String(mapping.target) : (mapping.type === "MonitorVolume" ? "mk_monitor" : "");
+                if (effTarget && (mapping.type === "VirtualSink" || mapping.type === "MonitorVolume")) {
                     for (let i = 0; i < faders.length; i++) {
-                        if (faders[i] && faders[i].isSink && root.matchesSinkTarget(faders[i].name, mapping.target)) {
+                        if (faders[i] && faders[i].isSink && root.matchesSinkTarget(faders[i].name, effTarget)) {
                             matchedNode = faders[i];
                             break;
                         }
                     }
-                } else if (mapping.type === "Source") {
+                } else if (effTarget && mapping.type === "Source") {
                     for (let i = 0; i < faders.length; i++) {
-                        if (faders[i] && !faders[i].isSink && root.matchesSinkTarget(faders[i].name, mapping.target)) {
+                        if (faders[i] && !faders[i].isSink && root.matchesSinkTarget(faders[i].name, effTarget)) {
                             matchedNode = faders[i];
                             break;
                         }
@@ -527,6 +548,8 @@ ShellRoot {
             let cfgLabel = "";
             if (mapping && mapping.label && String(mapping.label).trim().length > 0) {
                 cfgLabel = String(mapping.label).trim();
+            } else if (mapping && mapping.type === "MonitorVolume") {
+                cfgLabel = "Monitor";
             } else if (mapping && mapping.type === "VirtualSink" && root.virtualSinkMeta[mapping.target]) {
                 cfgLabel = root.virtualSinkMeta[mapping.target].label || "";
             }
@@ -785,7 +808,7 @@ ShellRoot {
         onTriggered: root.osdVisible = false
     }
 
-    function triggerOsd(kind, target, label, percent, routeTargets, timeoutMs) {
+    function triggerOsd(kind, target, label, percent, routeTargets, timeoutMs, monitorActive) {
         if (kind === "routing_cancel") {
             hideTimer.stop();
             root.osdVisible = false;
@@ -796,6 +819,7 @@ ShellRoot {
         root.activeLabel = label || "";
         root.activeRouteTargets = Array.isArray(routeTargets) ? routeTargets : [];
         root.activePercent = (percent !== undefined && percent !== null) ? percent : -1;
+        root.activeMonitor = !!monitorActive;
         root.osdVisible = true;
         hideTimer.interval = (timeoutMs && timeoutMs > 0) ? timeoutMs : 3200;
         hideTimer.restart();
@@ -830,6 +854,7 @@ ShellRoot {
                 const percent = payload.percent !== undefined ? payload.percent : -1;
                 const routeTargets = Array.isArray(payload.route_targets) ? payload.route_targets : [];
                 const timeoutMs = payload.timeout_ms || 0;
+                const monitorActive = !!payload.active;
                 if (kind === "source" && target.length > 0) {
                     const volOpt = percent >= 0 ? (percent / 100.0) : null;
                     const mutedOpt = (payload.muted !== undefined && payload.muted !== null) ? !!payload.muted : null;
@@ -837,7 +862,7 @@ ShellRoot {
                         root.updateSourceState(target, volOpt, mutedOpt);
                     }
                 }
-                root.triggerOsd(kind, target, label, percent, routeTargets, timeoutMs);
+                root.triggerOsd(kind, target, label, percent, routeTargets, timeoutMs, monitorActive);
             } catch (e) {
                 // Ignore partial writes while file is being rewritten
             }
@@ -917,18 +942,23 @@ ShellRoot {
                         anchors.centerIn: parent
                         spacing: 10
 
-                        // Compact header banner shown for default-sink switch, live routing, or command trigger
+                        // Compact header banner shown for default-sink switch, live routing, monitor mode, or command trigger
                         Rectangle {
                             visible: !card.isDesktopWidget && (root.activeKind === "defaultsink"
                                 || root.activeKind === "routing_pick"
                                 || root.activeKind === "routing_applied"
+                                || root.activeKind === "source_monitor"
                                 || (root.activeKind === "command" && root.activeLabel.length > 0))
                             Layout.fillWidth: true
                             Layout.preferredHeight: 30
                             radius: 9
-                            color: root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.22 : 0.14)
+                            color: root.activeKind === "source_monitor" && root.activeMonitor
+                                ? root.withAlpha(root.muteColor, 0.22)
+                                : root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.22 : 0.14)
                             border.width: 1
-                            border.color: root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.75 : 0.45)
+                            border.color: root.activeKind === "source_monitor" && root.activeMonitor
+                                ? root.withAlpha(root.muteColor, 0.75)
+                                : root.withAlpha(root.accentColor, root.activeKind === "routing_pick" ? 0.75 : 0.45)
 
                             RowLayout {
                                 anchors.fill: parent
@@ -944,6 +974,9 @@ ShellRoot {
                                         if (root.activeKind === "routing_applied") {
                                             return "✓ " + root.activeLabel + " →";
                                         }
+                                        if (root.activeKind === "source_monitor") {
+                                            return root.activeMonitor ? "🎧 Monitor AN:" : "🎧 Monitor AUS:";
+                                        }
                                         if (root.activeKind === "command") {
                                             return "⚡ Aktion:";
                                         }
@@ -951,7 +984,9 @@ ShellRoot {
                                     }
                                     font.pixelSize: 11
                                     font.weight: Font.DemiBold
-                                    color: root.accentColor
+                                    color: root.activeKind === "source_monitor" && root.activeMonitor
+                                        ? root.muteColor
+                                        : root.accentColor
                                 }
 
                                 Text {
@@ -961,6 +996,13 @@ ShellRoot {
                                         }
                                         if (root.activeKind === "routing_applied") {
                                             return root.formatRouteTargets(root.activeRouteTargets);
+                                        }
+                                        if (root.activeKind === "source_monitor") {
+                                            const srcName = root.activeLabel.length > 0 ? root.activeLabel : "Mikrofon";
+                                            if (root.activeMonitor) {
+                                                return srcName + " → " + root.formatRouteTargets(root.activeRouteTargets);
+                                            }
+                                            return srcName;
                                         }
                                         if (root.activeKind === "command") {
                                             return root.activeLabel;
@@ -1006,6 +1048,12 @@ ShellRoot {
                                         if (root.activeKind === "routing_pick" || root.activeKind === "routing_applied") {
                                             if (root.activeRouteTargets.length > 0) {
                                                 return isRoutingSelected;
+                                            }
+                                            return isDefault;
+                                        }
+                                        if (root.activeKind === "source_monitor" && root.activeMonitor) {
+                                            if (root.activeRouteTargets.length > 0) {
+                                                return root.nodeInTargetList(node.name, root.activeRouteTargets);
                                             }
                                             return isDefault;
                                         }
@@ -1287,7 +1335,7 @@ ShellRoot {
                                     readonly property bool isHighlighted: {
                                         if (card.isDesktopWidget || !isAssigned || !root.activeTarget) return false;
                                         if (isSource) {
-                                            if (root.activeKind !== "source") return false;
+                                            if (root.activeKind !== "source" && root.activeKind !== "source_monitor") return false;
                                         } else {
                                             if (root.activeKind !== "virtual_sink"
                                                 && root.activeKind !== "routing_pick"
@@ -1313,8 +1361,13 @@ ShellRoot {
                                     readonly property string displayName: isAssigned
                                         ? root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
                                         : (slot.configuredLabel.length > 0 ? slot.configuredLabel : ("Ch " + slot.channel))
+                                    readonly property bool isMonitorBus: slot.mapping !== null && slot.mapping.type === "MonitorVolume"
                                     readonly property string routeTag: isAssigned
-                                        ? (isSource ? "🎙️ INPUT" : root.virtualSinkRouteTag(node.name))
+                                        ? (isSource
+                                            ? "🎙️ INPUT"
+                                            : (isMonitorBus
+                                                ? ("🎧 → " + (root.primaryMonitorSink.length > 0 ? root.hardwareSinkLabelByName(root.primaryMonitorSink) : "STD"))
+                                                : root.virtualSinkRouteTag(node.name)))
                                         : "frei"
                                     readonly property bool isSurround: isAssigned && !isSource && root.isSurroundVirtualSink(node.name)
 

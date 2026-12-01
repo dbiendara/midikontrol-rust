@@ -15,6 +15,8 @@ struct OsdTrigger<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     muted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     route_targets: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u32>,
@@ -45,12 +47,14 @@ pub fn ensure_trigger_file() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_trigger(
     kind: &str,
     target: &str,
     label: &str,
     percent: i32,
     muted: Option<bool>,
+    active: Option<bool>,
     route_targets: Option<&[String]>,
     timeout_ms: Option<u32>,
 ) {
@@ -70,6 +74,7 @@ fn write_trigger(
         label,
         percent,
         muted,
+        active,
         route_targets,
         timeout_ms,
     };
@@ -89,19 +94,19 @@ fn source_label(target: &str) -> &str {
 }
 
 pub fn trigger_sink(target: &str, percent: i32) {
-    write_trigger("sink", target, "", percent, None, None, None);
+    write_trigger("sink", target, "", percent, None, None, None, None);
 }
 
 pub fn trigger_virtual_sink(target: &str, label: &str, percent: i32) {
-    write_trigger("virtual_sink", target, label, percent, None, None, None);
+    write_trigger("virtual_sink", target, label, percent, None, None, None, None);
 }
 
 pub fn trigger_default_sink() {
-    write_trigger("defaultsink", "", "", -1, None, None, None);
+    write_trigger("defaultsink", "", "", -1, None, None, None, None);
 }
 
 pub fn trigger_source(target: &str, percent: i32) {
-    write_trigger("source", target, source_label(target), percent, None, None, None);
+    write_trigger("source", target, source_label(target), percent, None, None, None, None);
 }
 
 pub fn trigger_source_mute(target: &str, muted: bool) {
@@ -112,6 +117,35 @@ pub fn trigger_source_mute(target: &str, muted: bool) {
         -1,
         Some(muted),
         None,
+        None,
+        None,
+    );
+}
+
+pub fn trigger_source_monitor(
+    target: &str,
+    label: &str,
+    monitor_sink: Option<&str>,
+    active: bool,
+) {
+    let resolved_label = if label.trim().is_empty() {
+        source_label(target)
+    } else {
+        label.trim()
+    };
+    let targets: Vec<String> = monitor_sink
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    write_trigger(
+        "source_monitor",
+        target,
+        resolved_label,
+        -1,
+        None,
+        Some(active),
+        Some(&targets),
         None,
     );
 }
@@ -128,6 +162,7 @@ pub fn trigger_routing_pick(
         label,
         -1,
         None,
+        None,
         Some(route_targets),
         Some(timeout_ms),
     );
@@ -140,13 +175,14 @@ pub fn trigger_routing_applied(virtual_sink: &str, label: &str, route_targets: &
         label,
         -1,
         None,
+        None,
         Some(route_targets),
         None,
     );
 }
 
 pub fn trigger_command(label: &str) {
-    write_trigger("command", "", label, -1, None, None, None);
+    write_trigger("command", "", label, -1, None, None, None, None);
 }
 
 #[cfg(test)]

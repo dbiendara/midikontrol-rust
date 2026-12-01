@@ -1,6 +1,6 @@
 {
   "enable_blinking": true,
-  "static_leds": [41, 42, 43, 44, 46, 32, 34, 38, 39],
+  "static_leds": [41, 42, 43, 44, 46, 32, 33, 34, 38, 39],
   "virtual_sinks": [
     {
       "name": "mk_media",
@@ -23,6 +23,7 @@
   ],
   "mappings": {
     "0": { "type": "Source", "target": "easyeffects_source" },
+    "1": { "type": "MonitorVolume", "target": "mk_monitor", "label": "Monitor", "blink_led": 33 },
     "2": { "type": "VirtualSink", "target": "mk_media" },
     "6": { "type": "VirtualSink", "target": "mk_musik", "blink_led": 38 },
     "7": { "type": "VirtualSink", "target": "mk_browser" },
@@ -36,6 +37,11 @@
     "44": { "type": "Media", "target": "next" },
     "46": { "type": "Media", "target": "defaultsink" },
     "48": { "type": "MuteSource", "target": "easyeffects_source" },
+    "49": {
+      "type": "MonitorSource",
+      "target": "easyeffects_source",
+      "monitor_sink": "alsa_output.usb-Burr-Brown_from_TI_USB_audio_CODEC-00.analog-stereo"
+    },
     "50": { "type": "MuteVirtualSink", "target": "mk_media" },
     "54": { "type": "MuteVirtualSink", "target": "mk_musik" },
     "55": { "type": "MuteVirtualSink", "target": "mk_browser" }

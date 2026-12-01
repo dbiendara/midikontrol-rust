@@ -60,6 +60,18 @@ pub fn flash_all_leds(conn: &mut MidiOutputConnection) {
     }
 }
 
+/// On nanoKONTROL2 Mute buttons (CC 48..=55), the LED follows mute semantics
+/// (lit when Monitor is OFF/muted, dark when Monitor is ON).
+/// On other buttons (e.g. Rec CC 64..=71), the LED lights up while Monitor is ON.
+#[must_use]
+pub const fn monitor_led_state(cc: u8, active: bool) -> bool {
+    if cc >= 48 && cc <= 55 {
+        !active
+    } else {
+        active
+    }
+}
+
 /// Query all required LED states from PulseAudio/PipeWire without holding the MIDI output lock.
 #[must_use]
 pub fn collect_led_states(config: &Config) -> Vec<(u8, bool)> {
@@ -73,6 +85,10 @@ pub fn collect_led_states(config: &Config) -> Vec<(u8, bool)> {
         match mapping {
             Mapping::MuteSource { target } => {
                 states.push((id, audio::is_device_muted(true, target)));
+            }
+            Mapping::MonitorSource { target, .. } => {
+                let active = audio::is_source_monitored(target);
+                states.push((id, monitor_led_state(id, active)));
             }
             Mapping::MuteSink { target } | Mapping::MuteVirtualSink { target } => {
                 states.push((id, audio::is_device_muted(false, target)));
@@ -141,5 +157,15 @@ mod tests {
             assert!(cur >= prev, "volume decreased at MIDI {v}: {prev} -> {cur}");
             prev = cur;
         }
+    }
+
+    #[test]
+    fn test_monitor_led_state_semantics() {
+        // Mute buttons (CC 48..=55): lit when Monitor is OFF (muted), off when Monitor is ON
+        assert!(monitor_led_state(49, false));
+        assert!(!monitor_led_state(49, true));
+        // Rec buttons (CC 64..=71): lit when Monitor is ON, off when Monitor is OFF
+        assert!(!monitor_led_state(64, false));
+        assert!(monitor_led_state(64, true));
     }
 }

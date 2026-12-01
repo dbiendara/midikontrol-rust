@@ -18,6 +18,8 @@ MAPPING_TYPES = (
     "MuteSink",
     "Source",
     "MuteSource",
+    "MonitorSource",
+    "MonitorVolume",
     "Media",
     "Command",
     "None",
@@ -130,7 +132,16 @@ class MidiConfigApp:
 
     def hardware_sinks(self) -> list[str]:
         virt = self.virtual_sink_names()
+        virt.add("mk_monitor")
         return [s for s in self.system_sinks if s not in virt]
+
+    def hardware_sink_label(self, sink_name: str) -> str:
+        for m in self.config.get("mappings", {}).values():
+            if isinstance(m, dict) and m.get("type") == "Sink" and m.get("target") == sink_name:
+                lbl = str(m.get("label", "")).strip()
+                if lbl:
+                    return lbl
+        return sink_name
 
     def refresh_system_audio(self) -> None:
         try:
@@ -282,6 +293,12 @@ class MidiConfigApp:
         subtitle = ""
         if is_virtual and mapping:
             subtitle = f"\n{self.virtual_sink_label(mapping.get('target', ''))[:12]}"
+        elif has_map and mapping and mapping.get("type") == "MonitorSource":
+            mon_sink = str(mapping.get("monitor_sink", "")).strip()
+            mon_lbl = self.hardware_sink_label(mon_sink) if mon_sink else "STD"
+            subtitle = f"\nMon:{mon_lbl[:8]}"
+        elif has_map and mapping and mapping.get("type") == "MonitorVolume":
+            subtitle = f"\n{str(mapping.get('label') or 'Monitor')[:12]}"
         elif has_map and mapping and mapping.get("label"):
             subtitle = f"\n{str(mapping.get('label', ''))[:12]}"
         elif has_map and mapping and mapping.get("type") == "Media":
@@ -549,7 +566,7 @@ class MidiConfigApp:
 
         win = tk.Toplevel(self.root)
         win.title(f"Konfig ID {midi_id}")
-        win.geometry("500x600")
+        win.geometry("520x670")
         win.transient(self.root)
 
         ttk.Label(
@@ -572,17 +589,23 @@ class MidiConfigApp:
         target_cb = ttk.Combobox(win, textvariable=target_var, width=48)
         target_cb.pack(padx=30, pady=5)
 
+        default_monitor_label = "Standard-Ausgang (Default Sink)"
+        ttk.Label(win, text="Monitor-Ausgabegerät (nur für MonitorSource):").pack(pady=(8, 2))
+        monitor_sink_var = tk.StringVar(value=current.get("monitor_sink", ""))
+        monitor_sink_cb = ttk.Combobox(win, textvariable=monitor_sink_var, width=48)
+        monitor_sink_cb.pack(padx=30, pady=4)
+
         ttk.Label(win, text="Release-Befehl beim Loslassen (optional, Push-to-Talk für Command):").pack(pady=(8, 2))
         release_target_var = tk.StringVar(value=current.get("release_target", ""))
         release_target_entry = ttk.Entry(win, textvariable=release_target_var, width=48)
         release_target_entry.pack(padx=30, pady=4)
 
-        ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source / Command):").pack(pady=(10, 2))
+        ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source / MonitorSource / Command):").pack(pady=(10, 2))
         label_var = tk.StringVar(value=current.get("label", ""))
         label_entry = ttk.Entry(win, textvariable=label_var, width=40)
         label_entry.pack(padx=30, pady=4)
 
-        ttk.Label(win, text="Blink-LED (optional, nur für VirtualSink):").pack(pady=(12, 0))
+        ttk.Label(win, text="Blink-LED (optional, für VirtualSink / MonitorVolume):").pack(pady=(12, 0))
         blink_opts = ["Keine"] + [f"{name} (ID {led_id})" for led_id, name in LED_NAMES.items() if led_id != midi_id]
         blink_var = tk.StringVar()
         curr_blink = current.get("blink_led")
@@ -591,13 +614,49 @@ class MidiConfigApp:
         blink_cb.pack(pady=5)
 
         virtual_display_to_name: dict[str, str] = {}
+        monitor_display_to_name: dict[str, str] = {}
 
         def update_ui_elements(_event=None) -> None:
             mapping_type = type_var.get()
-            blink_cb.config(state="readonly" if mapping_type == "VirtualSink" else "disabled")
-            label_entry.config(state="normal" if mapping_type in ("Sink", "Source", "Command") else "disabled")
+            blink_cb.config(
+                state="readonly" if mapping_type in ("VirtualSink", "MonitorVolume") else "disabled"
+            )
+            label_entry.config(
+                state="normal"
+                if mapping_type in ("Sink", "Source", "MonitorSource", "MonitorVolume", "Command")
+                else "disabled"
+            )
             release_target_entry.config(state="normal" if mapping_type == "Command" else "disabled")
             virtual_display_to_name.clear()
+            monitor_display_to_name.clear()
+
+            if mapping_type == "MonitorSource":
+                all_sinks = list(self.hardware_sinks())
+                for m in self.config.get("mappings", {}).values():
+                    if isinstance(m, dict) and m.get("type") == "Sink" and m.get("target"):
+                        if m["target"] not in all_sinks:
+                            all_sinks.append(m["target"])
+                curr_mon = str(current.get("monitor_sink", "")).strip()
+                if curr_mon and curr_mon not in all_sinks:
+                    all_sinks.append(curr_mon)
+
+                mon_opts = [default_monitor_label]
+                monitor_display_to_name[default_monitor_label] = ""
+                selected_mon = default_monitor_label
+                for sink in all_sinks:
+                    lbl = self.hardware_sink_label(sink)
+                    disp = f"{lbl} ({sink})" if lbl != sink else sink
+                    monitor_display_to_name[disp] = sink
+                    mon_opts.append(disp)
+                    if sink == curr_mon:
+                        selected_mon = disp
+                monitor_sink_cb["values"] = mon_opts
+                monitor_sink_cb.config(state="normal")
+                if not monitor_sink_var.get().strip() or monitor_sink_var.get().strip() == curr_mon:
+                    monitor_sink_var.set(selected_mon)
+            else:
+                monitor_sink_cb.config(state="disabled")
+                monitor_sink_cb["values"] = []
 
             if mapping_type in ("VirtualSink", "MuteVirtualSink"):
                 opts = []
@@ -615,9 +674,19 @@ class MidiConfigApp:
             elif mapping_type in ("Sink", "MuteSink"):
                 target_cb.config(state="normal")
                 target_cb["values"] = self.hardware_sinks()
-            elif mapping_type in ("Source", "MuteSource"):
+            elif mapping_type in ("Source", "MuteSource", "MonitorSource"):
                 target_cb.config(state="normal")
                 target_cb["values"] = self.system_sources
+                if mapping_type == "MonitorSource" and not target_var.get().strip() and 64 <= midi_id <= 71:
+                    fader_map = self.config.get("mappings", {}).get(str(midi_id - 64))
+                    if isinstance(fader_map, dict) and fader_map.get("type") == "Source" and fader_map.get("target"):
+                        target_var.set(fader_map["target"])
+            elif mapping_type == "MonitorVolume":
+                target_cb.config(state="readonly")
+                target_cb["values"] = ("mk_monitor",)
+                target_var.set("mk_monitor")
+                if not label_var.get().strip():
+                    label_var.set("Monitor")
             elif mapping_type == "Media":
                 target_cb.config(state="readonly")
                 target_cb["values"] = MEDIA_TARGETS
@@ -645,14 +714,19 @@ class MidiConfigApp:
                 raw_target = target_var.get().strip()
                 final_target = virtual_display_to_name.get(raw_target, raw_target)
                 new_map: dict = {"type": mapping_type, "target": final_target}
+                if mapping_type == "MonitorSource":
+                    raw_mon = monitor_sink_var.get().strip()
+                    final_mon = monitor_display_to_name.get(raw_mon, raw_mon)
+                    if final_mon:
+                        new_map["monitor_sink"] = final_mon
                 release_target = release_target_var.get().strip()
                 if mapping_type == "Command" and release_target:
                     new_map["release_target"] = release_target
                 custom_label = label_var.get().strip()
-                if mapping_type in ("Sink", "Source", "Command") and custom_label:
+                if mapping_type in ("Sink", "Source", "MonitorSource", "MonitorVolume", "Command") and custom_label:
                     new_map["label"] = custom_label
                 sel_blink = blink_var.get()
-                if mapping_type == "VirtualSink" and sel_blink != "Keine":
+                if mapping_type in ("VirtualSink", "MonitorVolume") and sel_blink != "Keine":
                     new_map["blink_led"] = int(sel_blink.split("ID ")[1].replace(")", ""))
                 self.config["mappings"][mid_str] = new_map
 
