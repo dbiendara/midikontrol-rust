@@ -286,6 +286,8 @@ class MidiConfigApp:
             subtitle = f"\n{str(mapping.get('label', ''))[:12]}"
         elif has_map and mapping and mapping.get("type") == "Media":
             subtitle = f"\n{mapping.get('target', '')[:12]}"
+        elif has_map and mapping and mapping.get("type") == "Command" and mapping.get("release_target"):
+            subtitle = "\n[PTT]"
 
         display_text = f"{label}\n{midi_id}{subtitle}" + ("\n[B]" if is_blink_target else "")
         btn = tk.Button(
@@ -547,7 +549,7 @@ class MidiConfigApp:
 
         win = tk.Toplevel(self.root)
         win.title(f"Konfig ID {midi_id}")
-        win.geometry("500x540")
+        win.geometry("500x600")
         win.transient(self.root)
 
         ttk.Label(
@@ -570,6 +572,11 @@ class MidiConfigApp:
         target_cb = ttk.Combobox(win, textvariable=target_var, width=48)
         target_cb.pack(padx=30, pady=5)
 
+        ttk.Label(win, text="Release-Befehl beim Loslassen (optional, Push-to-Talk für Command):").pack(pady=(8, 2))
+        release_target_var = tk.StringVar(value=current.get("release_target", ""))
+        release_target_entry = ttk.Entry(win, textvariable=release_target_var, width=48)
+        release_target_entry.pack(padx=30, pady=4)
+
         ttk.Label(win, text="Anzeigename im OSD (optional, für Sink / Source / Command):").pack(pady=(10, 2))
         label_var = tk.StringVar(value=current.get("label", ""))
         label_entry = ttk.Entry(win, textvariable=label_var, width=40)
@@ -589,6 +596,7 @@ class MidiConfigApp:
             mapping_type = type_var.get()
             blink_cb.config(state="readonly" if mapping_type == "VirtualSink" else "disabled")
             label_entry.config(state="normal" if mapping_type in ("Sink", "Source", "Command") else "disabled")
+            release_target_entry.config(state="normal" if mapping_type == "Command" else "disabled")
             virtual_display_to_name.clear()
 
             if mapping_type in ("VirtualSink", "MuteVirtualSink"):
@@ -637,6 +645,9 @@ class MidiConfigApp:
                 raw_target = target_var.get().strip()
                 final_target = virtual_display_to_name.get(raw_target, raw_target)
                 new_map: dict = {"type": mapping_type, "target": final_target}
+                release_target = release_target_var.get().strip()
+                if mapping_type == "Command" and release_target:
+                    new_map["release_target"] = release_target
                 custom_label = label_var.get().strip()
                 if mapping_type in ("Sink", "Source", "Command") and custom_label:
                     new_map["label"] = custom_label

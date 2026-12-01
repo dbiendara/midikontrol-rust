@@ -15,10 +15,11 @@ MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nan
   - Map faders to virtual sinks (`VirtualSink`) and inputs (`Source`), and upper knobs to hardware outputs (`Sink`), with optional custom OSD `label`s.
   - Dedicated mute buttons (`MuteVirtualSink`, `MuteSink`, `MuteSource` — all triggering the OSD) and media/routing buttons (`play`, `stop`, `prev`, `next`, `defaultsink`, `defaultsink_next`, `defaultsink_prev`, `reset_virtual_sinks`).
   - **Ordered Default-Sink Cycling:** `defaultsink_prev` / `defaultsink_next` (e.g. `Track <` / `Track >`) step backward/forward through connected hardware sinks in exact knob/OSD order.
+  - **Shell Commands & Push-to-Talk Macros:** Map arbitrary shell commands (`Command`) to any button with an optional OSD `label` and optional `release_target` for hold-to-trigger Push-to-Talk workflows (e.g. `voxtype record start` on press / `voxtype record stop` on release with live hold-LED feedback).
 - **LED Feedback:**
   - **Mute Sync:** LEDs reflect the current mute status of virtual sinks, hardware sinks, and sources.
   - **Static LEDs:** Keeps specific buttons illuminated for visibility.
-  - **Activity & Routing Blinking:** LEDs blink when audio is actively playing through a mapped virtual sink, and fast-blink during S-button routing-pick mode.
+  - **Activity, Hold & Routing Blinking:** LEDs blink when audio is actively playing through a mapped virtual sink, light up while holding a Push-to-Talk `Command` button (`release_target`), and fast-blink during S-button routing-pick mode.
   - **Startup Animation:** A randomized LED flash sequence on startup and wake from sleep.
 - **Quickshell nanoKONTROL2 OSD:**
   - Mirrors the physical layout of the KORG nanoKONTROL2 in the lower third of **every connected monitor**:
@@ -68,6 +69,7 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
     "7": { "type": "VirtualSink", "target": "mk_voice" },
     "16": { "type": "Sink", "target": "alsa_output.pci-0000_0d_00.4.analog-stereo" },
     "41": { "type": "Media", "target": "play" },
+    "45": { "type": "Command", "target": "voxtype record start", "release_target": "voxtype record stop" },
     "46": { "type": "Media", "target": "defaultsink" },
     "48": { "type": "MuteSource", "target": "easyeffects_source" },
     "54": { "type": "MuteVirtualSink", "target": "mk_musik" }
@@ -95,7 +97,7 @@ The application expects a configuration file at `~/.config/midicontrol/config.js
 | `Source` | Source Name | Sets volume for an input device / microphone (optional custom OSD `label`). |
 | `MuteSource` | Source Name | Toggles mute for an input device and shows the OSD. |
 | `Media` | `play`, `stop`, `prev`, `next`, `defaultsink`, `defaultsink_next`, `defaultsink_prev`, `reset_virtual_sinks` | Controls MPRIS media players, cycles the default hardware sink in knob order, or resets all virtual sinks back to dynamic default routing (`→ STD`). |
-| `Command` | Any shell command / macro | Runs an arbitrary command or script via `sh -c` in the background (non-blocking); optional `label` displays an `⚡ Aktion:` confirmation banner in the OSD. |
+| `Command` | Any shell command / macro | Runs an arbitrary command or script via `sh -c` in the background (non-blocking) on button press (`value > 0`). Optional `release_target` runs a second command on button release (`value == 0`) for Push-to-Talk workflows (e.g. `voxtype record start` / `voxtype record stop`) and illuminates the button LED while held. Optional `label` displays an `⚡ Aktion:` confirmation banner in the OSD. |
 
 ### Visual Configuration Tool (GUI)
 

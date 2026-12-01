@@ -122,6 +122,8 @@ pub enum Mapping {
     Command {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        release_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
 }
@@ -382,6 +384,34 @@ mod tests {
         assert!(matches_target("org.mpris.mediaplayer2.firefox", " vivaldi | Firefox "));
         assert!(!matches_target("application.name = \"mpv\"", "vivaldi|firefox"));
         assert!(!matches_target("anything", " | | "));
+    }
+
+    #[test]
+    fn test_command_mapping_with_and_without_release_target() {
+        let json = r#"{
+            "mappings": {
+                "60": { "type": "Command", "target": "systemctl suspend", "label": "Standby" },
+                "45": { "type": "Command", "target": "voxtype record start", "release_target": "voxtype record stop" }
+            }
+        }"#;
+
+        let cfg: Config = serde_json::from_str(json).expect("Failed to parse command mappings");
+        assert_eq!(
+            cfg.mappings.get(&60),
+            Some(&Mapping::Command {
+                target: "systemctl suspend".to_string(),
+                release_target: None,
+                label: Some("Standby".to_string()),
+            })
+        );
+        assert_eq!(
+            cfg.mappings.get(&45),
+            Some(&Mapping::Command {
+                target: "voxtype record start".to_string(),
+                release_target: Some("voxtype record stop".to_string()),
+                label: None,
+            })
+        );
     }
 
     #[test]

@@ -590,6 +590,21 @@ fn handle_solo_button(
     true
 }
 
+fn spawn_shell_command(cmd: String) {
+    thread::spawn(move || {
+        if let Err(err) = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            eprintln!("Fehler beim Ausführen von Befehl '{cmd}': {err}");
+        }
+    });
+}
+
 fn volume_changed(last_vols: &mut HashMap<u8, i32>, id: u8, vol: i32) -> bool {
     if last_vols.get(&id) == Some(&vol) {
         return false;
@@ -762,24 +777,35 @@ fn handle_midi_cc(
                 }
             }
         }
-        Mapping::Command { target, label } if value > 0 => {
-            let cmd = target.clone();
-            thread::spawn(move || {
-                if let Err(err) = Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    eprintln!("Fehler beim Ausführen von Befehl '{cmd}': {err}");
+        Mapping::Command {
+            target,
+            release_target,
+            label,
+        } => {
+            if value > 0 {
+                if !target.trim().is_empty() {
+                    spawn_shell_command(target);
                 }
-            });
-            if let Some(lbl) = label
-                && !lbl.trim().is_empty()
+                if release_target
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && let Ok(mut guard) = conn.lock()
+                {
+                    midi::set_led(&mut guard, id, true);
+                }
+                if let Some(lbl) = label
+                    && !lbl.trim().is_empty()
+                {
+                    osd::trigger_command(lbl.trim());
+                }
+            } else if let Some(rel) = release_target
+                && !rel.trim().is_empty()
             {
-                osd::trigger_command(lbl.trim());
+                spawn_shell_command(rel);
+                let is_static = config.read().ok().is_some_and(|cfg| cfg.is_static_led(id));
+                if let Ok(mut guard) = conn.lock() {
+                    midi::set_led(&mut guard, id, is_static);
+                }
             }
         }
         _ => {}
