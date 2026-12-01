@@ -83,8 +83,9 @@ ShellRoot {
     property double _lastTriggerTs: 0
     property int _lastDefaultSinkId: -1
 
-    // Live audio peak levels and playing flags per sink node.id (populated only while OSD is visible)
+    // Live audio peak levels, slow studio peak-hold levels, and playing flags per sink node.id
     property var sinkPeaks: ({})
+    property var sinkPeakHolds: ({})
     property var sinkPlaying: ({})
     // Fallback volume/mute state for virtual sources (e.g. easyeffects_source, Audio/Source/Virtual)
     // where Quickshell's PwNode.audio is null
@@ -144,9 +145,17 @@ ShellRoot {
     }
 
     function setSinkPeak(nodeId, value) {
+        if ((root.sinkPeaks[nodeId] || 0.0) === value) return;
         const next = Object.assign({}, root.sinkPeaks);
         next[nodeId] = value;
         root.sinkPeaks = next;
+    }
+
+    function setSinkPeakHold(nodeId, value) {
+        if ((root.sinkPeakHolds[nodeId] || 0.0) === value) return;
+        const next = Object.assign({}, root.sinkPeakHolds);
+        next[nodeId] = value;
+        root.sinkPeakHolds = next;
     }
 
     function setSinkPlaying(nodeId, playing) {
@@ -154,6 +163,48 @@ ShellRoot {
         const next = Object.assign({}, root.sinkPlaying);
         next[nodeId] = playing;
         root.sinkPlaying = next;
+    }
+
+    // Convert linear PipeWire peak amplitude [0..1+] to a perceptual IEC 60268-18 dB meter scale [0..1].
+    // Gives quiet signals (-50..-20 dB) clear visibility while expanding the musical range (-20..0 dB)
+    // so normal music dynamically dances in green/yellow and only true peaks (> -2 dB) hit red.
+    function peakToVisual(p) {
+        if (isNaN(p) || p <= 0.0005) return 0.0;
+        const db = 20.0 * Math.log(p) / Math.LN10;
+        let visual = 0.0;
+        if (db < -60.0) {
+            visual = 0.0;
+        } else if (db < -50.0) {
+            visual = (db + 60.0) * 0.0025;
+        } else if (db < -40.0) {
+            visual = 0.025 + (db + 50.0) * 0.005;
+        } else if (db < -30.0) {
+            visual = 0.075 + (db + 40.0) * 0.0075;
+        } else if (db < -20.0) {
+            visual = 0.150 + (db + 30.0) * 0.015;
+        } else {
+            visual = 0.300 + (db + 20.0) * 0.035;
+        }
+        return Math.max(0.0, Math.min(1.0, visual));
+    }
+
+    // IEC 60268-18 color thresholds:
+    //   > 0.93 (~ -2 dBFS): Red (true peak / near clipping)
+    //   > 0.72 (~ -8 dBFS): Yellow (loud musical accents / beats)
+    //   <= 0.72:            Green (normal listening level)
+    function vuColorForPeak(visual) {
+        if (visual > 0.93) return root.activeHigh;
+        if (visual > 0.72) return root.activeMid;
+        return root.activeGreen;
+    }
+
+    // Multi-channel IEC958/AC3 surround sinks (e.g. a52:1 with device.routes=0) cause WirePlumber
+    // to fallback-route Quickshell's PwNodePeakMonitor onto the default stereo sink.
+    // Monitor those sinks directly via parec on `<sink_name>.monitor` instead.
+    function needsParecPeakMonitor(node) {
+        if (!node || !node.isSink) return false;
+        const name = (node.name || "").toLowerCase();
+        return name.indexOf("iec958-ac3") !== -1 || name.indexOf("surround-") !== -1;
     }
 
     function updateSourceState(name, volumeOpt, mutedOpt) {
@@ -487,6 +538,28 @@ ShellRoot {
         return withAudio;
     }
 
+    readonly property var nativePeakMonitorNodes: {
+        const result = [];
+        for (let i = 0; i < root.allTrackedSinks.length; i++) {
+            const node = root.allTrackedSinks[i];
+            if (node && !root.needsParecPeakMonitor(node)) {
+                result.push(node);
+            }
+        }
+        return result;
+    }
+
+    readonly property var parecPeakMonitorSinks: {
+        const result = [];
+        for (let i = 0; i < root.allTrackedSinks.length; i++) {
+            const node = root.allTrackedSinks[i];
+            if (node && root.needsParecPeakMonitor(node)) {
+                result.push(node);
+            }
+        }
+        return result;
+    }
+
     // Fixed 8-channel nanoKONTROL2 slots for upper Knobs (CC 16..23)
     readonly property var knobSlots: {
         const _rev = root.configRevision;
@@ -588,8 +661,10 @@ ShellRoot {
     // Single shared peak monitor per sink/source:
     // - Output sinks & virtual sinks stay live while either the OSD or the desktop widget is active
     // - Input sources (microphones) are only monitored while the short OSD overlay is visible
+    // - Multi-channel IEC958/AC3 surround sinks use parecPeakMonitorSinks below so WirePlumber
+    //   cannot fallback-route them onto the default stereo sink.
     Variants {
-        model: root.allTrackedSinks
+        model: root.nativePeakMonitorNodes
 
         QtObject {
             id: monitorHolder
@@ -598,14 +673,30 @@ ShellRoot {
             readonly property bool monitorActive: (modelData && modelData.isSink) ? root.outputPeaksActive : root.osdVisible
             property real targetPeak: 0.0
             property real smoothedPeak: 0.0
+            property real peakHold: 0.0
+            property double peakHoldUntil: 0
+            property double lastSampleTime: 0
 
             onMonitorActiveChanged: {
                 if (!monitorActive) {
                     holdTimer.stop();
                     monitorHolder.targetPeak = 0.0;
                     monitorHolder.smoothedPeak = 0.0;
+                    monitorHolder.peakHold = 0.0;
+                    monitorHolder.peakHoldUntil = 0;
                     root.setSinkPlaying(monitorHolder.nodeId, false);
                     root.setSinkPeak(monitorHolder.nodeId, 0.0);
+                    root.setSinkPeakHold(monitorHolder.nodeId, 0.0);
+                }
+            }
+
+            Component.onDestruction: {
+                holdTimer.stop();
+                decayTimer.stop();
+                if (monitorHolder.nodeId >= 0) {
+                    root.setSinkPlaying(monitorHolder.nodeId, false);
+                    root.setSinkPeak(monitorHolder.nodeId, 0.0);
+                    root.setSinkPeakHold(monitorHolder.nodeId, 0.0);
                 }
             }
 
@@ -614,39 +705,66 @@ ShellRoot {
                 enabled: monitorHolder.monitorActive
                 onPeakChanged: {
                     const p = isNaN(peak) ? 0.0 : peak;
-                    const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
+                    const visual = root.peakToVisual(p);
+                    const now = Date.now();
+                    monitorHolder.lastSampleTime = now;
                     monitorHolder.targetPeak = visual;
                     if (visual > monitorHolder.smoothedPeak) {
-                        monitorHolder.smoothedPeak = monitorHolder.smoothedPeak + (visual - monitorHolder.smoothedPeak) * 0.45;
+                        // Fast live attack so transients punch immediately
+                        monitorHolder.smoothedPeak = monitorHolder.smoothedPeak + (visual - monitorHolder.smoothedPeak) * 0.78;
                         root.setSinkPeak(monitorHolder.nodeId, monitorHolder.smoothedPeak);
                     }
-                    if (p > 0.0015) {
+                    if (visual >= monitorHolder.peakHold) {
+                        monitorHolder.peakHold = visual;
+                        monitorHolder.peakHoldUntil = now + 450;
+                        root.setSinkPeakHold(monitorHolder.nodeId, visual);
+                    }
+                    if (visual > 0.02) {
                         root.setSinkPlaying(monitorHolder.nodeId, true);
                         holdTimer.restart();
                     }
                 }
             }
 
-            // Smooth VU ballistics: relaxed decay at ~30fps while active
+            // Dual-layer studio VU ballistics:
+            // - Front (live): snappy falloff (~0.44s full-scale) following live beats
+            // - Back (peak-hold): holds peak for 450ms, then glides down smoothly (~2.2s full-scale)
             property Timer decayTimer: Timer {
                 interval: 33
                 repeat: true
-                running: monitorHolder.monitorActive && (monitorHolder.smoothedPeak > 0.003 || monitorHolder.targetPeak > 0.003)
+                running: monitorHolder.monitorActive
+                    && (monitorHolder.smoothedPeak > 0.003 || monitorHolder.targetPeak > 0.003 || monitorHolder.peakHold > 0.003)
                 onTriggered: {
+                    const now = Date.now();
+                    if (monitorHolder.targetPeak > 0.0 && (now - monitorHolder.lastSampleTime) > 90) {
+                        monitorHolder.targetPeak = 0.0;
+                    }
                     const cur = monitorHolder.smoothedPeak;
                     const tgt = monitorHolder.targetPeak;
                     let next = cur;
                     if (tgt > cur) {
-                        next = cur + (tgt - cur) * 0.35;
+                        next = cur + (tgt - cur) * 0.70;
                     } else {
-                        // Gentle falloff (~0.7s from full scale to zero)
-                        next = Math.max(tgt, cur * 0.88 - 0.004);
+                        next = Math.max(tgt, cur - 0.075);
                     }
                     if (next < 0.003 && tgt < 0.003) {
                         next = 0.0;
                     }
                     monitorHolder.smoothedPeak = next;
                     root.setSinkPeak(monitorHolder.nodeId, next);
+
+                    let nextHold = monitorHolder.peakHold;
+                    if (next > nextHold) {
+                        nextHold = next;
+                        monitorHolder.peakHoldUntil = now + 450;
+                    } else if (now >= monitorHolder.peakHoldUntil) {
+                        nextHold = Math.max(next, nextHold - 0.015);
+                    }
+                    if (nextHold < 0.003 && next < 0.003) {
+                        nextHold = 0.0;
+                    }
+                    monitorHolder.peakHold = nextHold;
+                    root.setSinkPeakHold(monitorHolder.nodeId, nextHold);
                 }
             }
 
@@ -656,6 +774,160 @@ ShellRoot {
                 onTriggered: {
                     monitorHolder.targetPeak = 0.0;
                     root.setSinkPlaying(monitorHolder.nodeId, false);
+                }
+            }
+        }
+    }
+
+    // Dedicated parec peak monitor for multi-channel IEC958/AC3 surround sinks (e.g. 5.1)
+    // where WirePlumber otherwise fallback-routes PwNodePeakMonitor onto the default stereo sink.
+    Variants {
+        model: root.parecPeakMonitorSinks
+
+        QtObject {
+            id: surroundPoller
+            required property var modelData
+            readonly property int nodeId: modelData ? modelData.id : -1
+            readonly property string sinkName: (modelData && modelData.name) ? modelData.name : ""
+            readonly property bool monitorActive: root.outputPeaksActive && sinkName.length > 0
+            property real targetPeak: 0.0
+            property real smoothedPeak: 0.0
+            property real peakHold: 0.0
+            property double peakHoldUntil: 0
+            property double lastSampleTime: 0
+
+            onMonitorActiveChanged: {
+                if (!monitorActive) {
+                    surroundHoldTimer.stop();
+                    surroundPoller.targetPeak = 0.0;
+                    surroundPoller.smoothedPeak = 0.0;
+                    surroundPoller.peakHold = 0.0;
+                    surroundPoller.peakHoldUntil = 0;
+                    root.setSinkPlaying(surroundPoller.nodeId, false);
+                    root.setSinkPeak(surroundPoller.nodeId, 0.0);
+                    root.setSinkPeakHold(surroundPoller.nodeId, 0.0);
+                }
+            }
+
+            Component.onDestruction: {
+                surroundHoldTimer.stop();
+                surroundDecayTimer.stop();
+                surroundPeakProc.running = false;
+                if (surroundPoller.nodeId >= 0) {
+                    root.setSinkPlaying(surroundPoller.nodeId, false);
+                    root.setSinkPeak(surroundPoller.nodeId, 0.0);
+                    root.setSinkPeakHold(surroundPoller.nodeId, 0.0);
+                }
+            }
+
+            property Process surroundPeakProc: Process {
+                running: surroundPoller.monitorActive
+                command: [
+                    "python3", "-u", "-c",
+                    "import ctypes, signal, struct, subprocess, sys\n" +
+                    "def pdeath():\n" +
+                    "    try:\n" +
+                    "        ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)\n" +
+                    "    except Exception:\n" +
+                    "        pass\n" +
+                    "dev = sys.argv[1] + '.monitor'\n" +
+                    "p = subprocess.Popen(['parec', '--device=' + dev, '--format=float32le', '--channels=6', '--rate=8000', '--latency-msec=30', '--process-time-msec=20', '--client-name=midikontrol-osd', '--stream-name=peak-meter-51'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=pdeath)\n" +
+                    "def stop(*_):\n" +
+                    "    try: p.terminate()\n" +
+                    "    except Exception: pass\n" +
+                    "    sys.exit(0)\n" +
+                    "signal.signal(signal.SIGTERM, stop)\n" +
+                    "signal.signal(signal.SIGINT, stop)\n" +
+                    "chunk = 256 * 6 * 4\n" +
+                    "try:\n" +
+                    "    while True:\n" +
+                    "        data = p.stdout.read(chunk)\n" +
+                    "        if not data or len(data) < 4: break\n" +
+                    "        n = len(data) // 4\n" +
+                    "        vals = struct.unpack('<' + str(n) + 'f', data[:n*4])\n" +
+                    "        pk = max(abs(v) for v in vals)\n" +
+                    "        sys.stdout.write(f'{pk:.6f}\\n')\n" +
+                    "        sys.stdout.flush()\n" +
+                    "finally:\n" +
+                    "    try: p.terminate()\n" +
+                    "    except Exception: pass\n",
+                    surroundPoller.sinkName
+                ]
+                onExited: {
+                    surroundPoller.targetPeak = 0.0;
+                    root.setSinkPlaying(surroundPoller.nodeId, false);
+                }
+                stdout: SplitParser {
+                    onRead: data => {
+                        if (!surroundPoller.monitorActive) return;
+                        const p = parseFloat(data);
+                        if (isNaN(p)) return;
+                        const visual = root.peakToVisual(p);
+                        const now = Date.now();
+                        surroundPoller.lastSampleTime = now;
+                        surroundPoller.targetPeak = visual;
+                        if (visual > surroundPoller.smoothedPeak) {
+                            surroundPoller.smoothedPeak = surroundPoller.smoothedPeak + (visual - surroundPoller.smoothedPeak) * 0.78;
+                            root.setSinkPeak(surroundPoller.nodeId, surroundPoller.smoothedPeak);
+                        }
+                        if (visual >= surroundPoller.peakHold) {
+                            surroundPoller.peakHold = visual;
+                            surroundPoller.peakHoldUntil = now + 450;
+                            root.setSinkPeakHold(surroundPoller.nodeId, visual);
+                        }
+                        if (visual > 0.02) {
+                            root.setSinkPlaying(surroundPoller.nodeId, true);
+                            surroundHoldTimer.restart();
+                        }
+                    }
+                }
+            }
+
+            property Timer surroundDecayTimer: Timer {
+                interval: 33
+                repeat: true
+                running: surroundPoller.monitorActive
+                    && (surroundPoller.smoothedPeak > 0.003 || surroundPoller.targetPeak > 0.003 || surroundPoller.peakHold > 0.003)
+                onTriggered: {
+                    const now = Date.now();
+                    if (surroundPoller.targetPeak > 0.0 && (now - surroundPoller.lastSampleTime) > 90) {
+                        surroundPoller.targetPeak = 0.0;
+                    }
+                    const cur = surroundPoller.smoothedPeak;
+                    const tgt = surroundPoller.targetPeak;
+                    let next = cur;
+                    if (tgt > cur) {
+                        next = cur + (tgt - cur) * 0.70;
+                    } else {
+                        next = Math.max(tgt, cur - 0.075);
+                    }
+                    if (next < 0.003 && tgt < 0.003) {
+                        next = 0.0;
+                    }
+                    surroundPoller.smoothedPeak = next;
+                    root.setSinkPeak(surroundPoller.nodeId, next);
+
+                    let nextHold = surroundPoller.peakHold;
+                    if (next > nextHold) {
+                        nextHold = next;
+                        surroundPoller.peakHoldUntil = now + 450;
+                    } else if (now >= surroundPoller.peakHoldUntil) {
+                        nextHold = Math.max(next, nextHold - 0.015);
+                    }
+                    if (nextHold < 0.003 && next < 0.003) {
+                        nextHold = 0.0;
+                    }
+                    surroundPoller.peakHold = nextHold;
+                    root.setSinkPeakHold(surroundPoller.nodeId, nextHold);
+                }
+            }
+
+            property Timer surroundHoldTimer: Timer {
+                interval: 700
+                repeat: false
+                onTriggered: {
+                    surroundPoller.targetPeak = 0.0;
+                    root.setSinkPlaying(surroundPoller.nodeId, false);
                 }
             }
         }
@@ -674,6 +946,9 @@ ShellRoot {
             readonly property string sourceName: (modelData && modelData.name) ? modelData.name : ""
             property real targetPeak: 0.0
             property real smoothedPeak: 0.0
+            property real peakHold: 0.0
+            property double peakHoldUntil: 0
+            property double lastSampleTime: 0
 
             property Process proc: Process {
                 command: ["sh", "-c", "pactl get-source-volume \"$1\" && pactl get-source-mute \"$1\"", "_", srcPoller.sourceName]
@@ -728,13 +1003,20 @@ ShellRoot {
                         if (!root.osdVisible) return;
                         const p = parseFloat(data);
                         if (isNaN(p)) return;
-                        const visual = Math.min(1.0, Math.sqrt(Math.max(0.0, p)) * 1.15);
+                        const visual = root.peakToVisual(p);
+                        const now = Date.now();
+                        srcPoller.lastSampleTime = now;
                         srcPoller.targetPeak = visual;
                         if (visual > srcPoller.smoothedPeak) {
-                            srcPoller.smoothedPeak = srcPoller.smoothedPeak + (visual - srcPoller.smoothedPeak) * 0.45;
+                            srcPoller.smoothedPeak = srcPoller.smoothedPeak + (visual - srcPoller.smoothedPeak) * 0.78;
                             root.setSinkPeak(srcPoller.nodeId, srcPoller.smoothedPeak);
                         }
-                        if (p > 0.0015) {
+                        if (visual >= srcPoller.peakHold) {
+                            srcPoller.peakHold = visual;
+                            srcPoller.peakHoldUntil = now + 450;
+                            root.setSinkPeakHold(srcPoller.nodeId, visual);
+                        }
+                        if (visual > 0.02) {
                             root.setSinkPlaying(srcPoller.nodeId, true);
                             srcHoldTimer.restart();
                         }
@@ -745,21 +1027,39 @@ ShellRoot {
             property Timer srcDecayTimer: Timer {
                 interval: 33
                 repeat: true
-                running: root.osdVisible && (srcPoller.smoothedPeak > 0.003 || srcPoller.targetPeak > 0.003)
+                running: root.osdVisible
+                    && (srcPoller.smoothedPeak > 0.003 || srcPoller.targetPeak > 0.003 || srcPoller.peakHold > 0.003)
                 onTriggered: {
+                    const now = Date.now();
+                    if (srcPoller.targetPeak > 0.0 && (now - srcPoller.lastSampleTime) > 90) {
+                        srcPoller.targetPeak = 0.0;
+                    }
                     const cur = srcPoller.smoothedPeak;
                     const tgt = srcPoller.targetPeak;
                     let next = cur;
                     if (tgt > cur) {
-                        next = cur + (tgt - cur) * 0.35;
+                        next = cur + (tgt - cur) * 0.70;
                     } else {
-                        next = Math.max(tgt, cur * 0.88 - 0.004);
+                        next = Math.max(tgt, cur - 0.075);
                     }
                     if (next < 0.003 && tgt < 0.003) {
                         next = 0.0;
                     }
                     srcPoller.smoothedPeak = next;
                     root.setSinkPeak(srcPoller.nodeId, next);
+
+                    let nextHold = srcPoller.peakHold;
+                    if (next > nextHold) {
+                        nextHold = next;
+                        srcPoller.peakHoldUntil = now + 450;
+                    } else if (now >= srcPoller.peakHoldUntil) {
+                        nextHold = Math.max(next, nextHold - 0.015);
+                    }
+                    if (nextHold < 0.003 && next < 0.003) {
+                        nextHold = 0.0;
+                    }
+                    srcPoller.peakHold = nextHold;
+                    root.setSinkPeakHold(srcPoller.nodeId, nextHold);
                 }
             }
 
@@ -783,8 +1083,11 @@ ShellRoot {
                         srcHoldTimer.stop();
                         srcPoller.targetPeak = 0.0;
                         srcPoller.smoothedPeak = 0.0;
+                        srcPoller.peakHold = 0.0;
+                        srcPoller.peakHoldUntil = 0;
                         root.setSinkPlaying(srcPoller.nodeId, false);
                         root.setSinkPeak(srcPoller.nodeId, 0.0);
+                        root.setSinkPeakHold(srcPoller.nodeId, 0.0);
                     }
                 }
             }
@@ -945,6 +1248,7 @@ ShellRoot {
                         // Compact header banner shown for default-sink switch, live routing, monitor mode, or command trigger
                         Rectangle {
                             visible: !card.isDesktopWidget && (root.activeKind === "defaultsink"
+                                || root.activeKind === "upmix_toggle"
                                 || root.activeKind === "routing_pick"
                                 || root.activeKind === "routing_applied"
                                 || root.activeKind === "source_monitor"
@@ -977,6 +1281,9 @@ ShellRoot {
                                         if (root.activeKind === "source_monitor") {
                                             return root.activeMonitor ? "🎧 Monitor AN:" : "🎧 Monitor AUS:";
                                         }
+                                        if (root.activeKind === "upmix_toggle") {
+                                            return root.activeMonitor ? "🔊 5.1 Upmix AN:" : "🔈 5.1 Upmix AUS:";
+                                        }
                                         if (root.activeKind === "command") {
                                             return "⚡ Aktion:";
                                         }
@@ -1003,6 +1310,15 @@ ShellRoot {
                                                 return srcName + " → " + root.formatRouteTargets(root.activeRouteTargets);
                                             }
                                             return srcName;
+                                        }
+                                        if (root.activeKind === "upmix_toggle") {
+                                            if (root.activeMonitor) {
+                                                return "Stereo → 5.1 Surround";
+                                            }
+                                            if (root.activeLabel && root.activeLabel.length > 0) {
+                                                return "→ " + root.activeLabel;
+                                            }
+                                            return "→ " + root.sinkDisplayName(Pipewire.defaultAudioSink, "");
                                         }
                                         if (root.activeKind === "command") {
                                             return root.activeLabel;
@@ -1038,13 +1354,18 @@ ShellRoot {
                                     readonly property var node: slot.node
                                     readonly property bool isAssigned: node !== null
                                     readonly property bool isOffline: !isAssigned && slot.mapping !== null && slot.mapping.type === "Sink"
-                                    readonly property bool isDefault: isAssigned && Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.id === node.id
+                                    readonly property bool isUpmixDefault: isAssigned
+                                        && Pipewire.defaultAudioSink !== null
+                                        && (Pipewire.defaultAudioSink.name || "").toLowerCase() === "stereo_to_5.1"
+                                        && (node.name || "").indexOf("iec958-ac3-surround-51") !== -1
+                                    readonly property bool isDefault: isAssigned && Pipewire.defaultAudioSink !== null
+                                        && (Pipewire.defaultAudioSink.id === node.id || isUpmixDefault)
                                     readonly property bool isRoutingSelected: !card.isDesktopWidget && isAssigned
                                         && (root.activeKind === "routing_pick" || root.activeKind === "routing_applied")
                                         && root.nodeInTargetList(node.name, root.activeRouteTargets)
                                     readonly property bool isHighlighted: {
                                         if (card.isDesktopWidget || !isAssigned) return false;
-                                        if (root.activeKind === "defaultsink") return isDefault;
+                                        if (root.activeKind === "defaultsink" || root.activeKind === "upmix_toggle") return isDefault;
                                         if (root.activeKind === "routing_pick" || root.activeKind === "routing_applied") {
                                             if (root.activeRouteTargets.length > 0) {
                                                 return isRoutingSelected;
@@ -1065,6 +1386,7 @@ ShellRoot {
                                     readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
                                     readonly property int volPercent: Math.round(rawVol * 100)
                                     readonly property real livePeak: isAssigned ? (root.sinkPeaks[node.id] || 0.0) : 0.0
+                                    readonly property real livePeakHold: isAssigned ? (root.sinkPeakHolds[node.id] || 0.0) : 0.0
                                     readonly property bool isPlaying: isAssigned && !!root.sinkPlaying[node.id] && !isMuted
                                     readonly property string displayName: isAssigned
                                         ? root.sinkDisplayName(node, "Ausgang")
@@ -1132,7 +1454,7 @@ ShellRoot {
                                                 Text {
                                                     id: hwStdLabel
                                                     anchors.centerIn: parent
-                                                    text: "★ STD"
+                                                    text: knobCol.isUpmixDefault ? "★ UPMIX" : "★ STD"
                                                     font.pixelSize: 8
                                                     font.weight: Font.Bold
                                                     color: root.accentColor
@@ -1163,9 +1485,7 @@ ShellRoot {
                                                 Layout.preferredWidth: 7
                                                 Layout.preferredHeight: 7
                                                 radius: 4
-                                                color: knobCol.livePeak > 0.85
-                                                    ? root.activeHigh
-                                                    : (knobCol.livePeak > 0.60 ? root.activeMid : root.activeGreen)
+                                                color: root.vuColorForPeak(knobCol.livePeak)
                                             }
 
                                             Item { Layout.fillWidth: true }
@@ -1186,6 +1506,7 @@ ShellRoot {
                                                 property bool highlighted: knobCol.isHighlighted
                                                 property bool isDef: knobCol.isDefault
                                                 property real peak: knobCol.livePeak
+                                                property real peakHold: knobCol.livePeakHold
                                                 property color accent: root.accentColor
 
                                                 onRatioChanged: requestPaint()
@@ -1193,6 +1514,7 @@ ShellRoot {
                                                 onHighlightedChanged: requestPaint()
                                                 onIsDefChanged: requestPaint()
                                                 onPeakChanged: requestPaint()
+                                                onPeakHoldChanged: requestPaint()
                                                 onAccentChanged: requestPaint()
                                                 onVisibleChanged: if (visible) requestPaint()
                                                 Component.onCompleted: requestPaint()
@@ -1212,16 +1534,36 @@ ShellRoot {
                                                     const endAngle = startAngle + sweep;
                                                     const valAngle = startAngle + sweep * ratio;
 
-                                                    // Outer subtle VU ring when audio is playing
+                                                    // Outer dual-layer studio VU ring:
+                                                    // 1) Back layer: subtle semi-transparent peak-hold trail + peak tip dot
+                                                    if (!muted && peakHold > 0.02) {
+                                                        const holdClamped = Math.min(1.0, peakHold);
+                                                        const holdEnd = startAngle + sweep * holdClamped;
+                                                        const holdColor = root.vuColorForPeak(holdClamped);
+                                                        ctx.beginPath();
+                                                        ctx.arc(cx, cy, r + 4, startAngle, holdEnd, false);
+                                                        ctx.lineWidth = 2.2;
+                                                        ctx.lineCap = "round";
+                                                        ctx.strokeStyle = root.withAlpha(holdColor, 0.30);
+                                                        ctx.stroke();
+
+                                                        // Crisp peak-hold tip marker
+                                                        const tx = cx + Math.cos(holdEnd) * (r + 4);
+                                                        const ty = cy + Math.sin(holdEnd) * (r + 4);
+                                                        ctx.beginPath();
+                                                        ctx.arc(tx, ty, 1.5, 0, Math.PI * 2, false);
+                                                        ctx.fillStyle = root.withAlpha(holdColor, 0.85);
+                                                        ctx.fill();
+                                                    }
+
+                                                    // 2) Front layer: snappy live audio VU ring
                                                     if (!muted && peak > 0.02) {
                                                         const vuEnd = startAngle + sweep * Math.min(1.0, peak);
                                                         ctx.beginPath();
                                                         ctx.arc(cx, cy, r + 4, startAngle, vuEnd, false);
                                                         ctx.lineWidth = 2.2;
                                                         ctx.lineCap = "round";
-                                                        ctx.strokeStyle = peak > 0.85
-                                                            ? root.activeHigh
-                                                            : (peak > 0.60 ? root.activeMid : root.activeGreen);
+                                                        ctx.strokeStyle = root.vuColorForPeak(peak);
                                                         ctx.stroke();
                                                     }
 
@@ -1357,6 +1699,7 @@ ShellRoot {
                                     readonly property real volRatio: Math.max(0, Math.min(1.0, rawVol))
                                     readonly property int volPercent: Math.round(rawVol * 100)
                                     readonly property real livePeak: isAssigned ? (root.sinkPeaks[node.id] || 0.0) : 0.0
+                                    readonly property real livePeakHold: isAssigned ? (root.sinkPeakHolds[node.id] || 0.0) : 0.0
                                     readonly property bool isPlaying: isAssigned && !!root.sinkPlaying[node.id] && !isMuted
                                     readonly property string displayName: isAssigned
                                         ? root.sinkDisplayName(node, isSource ? "Mikrofon" : "Kanal")
@@ -1568,7 +1911,7 @@ ShellRoot {
                                                 }
                                             }
 
-                                            // Live audio activity VU meter
+                                            // Dual-layer studio VU meter (back: semi-transparent peak-hold + cap, front: fast live bar)
                                             Rectangle {
                                                 id: vuTrack
                                                 Layout.fillHeight: true
@@ -1579,19 +1922,40 @@ ShellRoot {
                                                 color: Qt.rgba(1.0, 1.0, 1.0, 0.06)
                                                 clip: true
 
+                                                // Back layer: subtle peak-hold bar that lingers briefly and glides down slowly
+                                                Rectangle {
+                                                    id: vuPeakHoldBar
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.bottom: parent.bottom
+                                                    radius: 3
+                                                    height: faderCol.isMuted ? 0 : Math.max(0, Math.min(1.0, faderCol.livePeakHold)) * parent.height
+                                                    color: root.withAlpha(root.vuColorForPeak(faderCol.livePeakHold), 0.30)
+
+                                                    // Crisp 2px peak-hold cap at the top edge
+                                                    Rectangle {
+                                                        visible: !faderCol.isMuted && faderCol.livePeakHold > 0.02
+                                                        anchors.left: parent.left
+                                                        anchors.right: parent.right
+                                                        anchors.top: parent.top
+                                                        height: 2
+                                                        radius: 1
+                                                        color: root.withAlpha(root.vuColorForPeak(faderCol.livePeakHold), 0.85)
+                                                    }
+                                                }
+
+                                                // Front layer: fast live audio VU bar
                                                 Rectangle {
                                                     anchors.left: parent.left
                                                     anchors.right: parent.right
                                                     anchors.bottom: parent.bottom
                                                     radius: 3
                                                     height: faderCol.isMuted ? 0 : Math.max(0, Math.min(1.0, faderCol.livePeak)) * parent.height
-                                                    color: faderCol.livePeak > 0.85
-                                                        ? root.activeHigh
-                                                        : (faderCol.livePeak > 0.60 ? root.activeMid : root.activeGreen)
+                                                    color: root.vuColorForPeak(faderCol.livePeak)
 
                                                     Behavior on height {
                                                         NumberAnimation {
-                                                            duration: 85
+                                                            duration: 30
                                                             easing.type: Easing.OutCubic
                                                         }
                                                     }
