@@ -520,6 +520,52 @@ pub fn sync_active_source_monitors(
     }
 }
 
+fn is_surround_51_sink(sink_name: &str) -> bool {
+    sink_name.eq_ignore_ascii_case(SURROUND_51_SINK_NAME)
+        || sink_name
+            .to_ascii_lowercase()
+            .contains("iec958-ac3-surround-51")
+}
+
+/// Resolve the effective PipeWire output sinks for a fixed-output virtual sink.
+/// When 5.1 Upmix (`Stereo_to_5.1`) is active, manual routes to the 5.1 sink transparently
+/// target `Stereo_to_5.1` while keeping the underlying 5.1 sink configured in `config.json`.
+#[must_use]
+fn resolve_fixed_output_sinks<'a>(outputs: &'a [String], upmix_active: bool) -> Vec<&'a str> {
+    let mut resolved: Vec<&'a str> = Vec::with_capacity(outputs.len());
+    for output_sink in outputs {
+        let effective = if upmix_active && is_surround_51_sink(output_sink) {
+            UPMIX_SINK_NAME
+        } else {
+            output_sink.as_str()
+        };
+        if !resolved.iter().any(|s| s.eq_ignore_ascii_case(effective)) {
+            resolved.push(effective);
+        }
+    }
+    resolved
+}
+
+fn loaded_loopbacks_match_sinks(matching: &[&ModuleInfo], desired_sinks: &[&str]) -> bool {
+    if matching.len() != desired_sinks.len() {
+        return false;
+    }
+    let mut remaining: Vec<&str> = desired_sinks.to_vec();
+    for m in matching {
+        let Some(loaded_sink) = extract_arg_value(&m.args, "sink") else {
+            return false;
+        };
+        let Some(pos) = remaining
+            .iter()
+            .position(|want| want.eq_ignore_ascii_case(loaded_sink))
+        else {
+            return false;
+        };
+        remaining.swap_remove(pos);
+    }
+    remaining.is_empty()
+}
+
 fn load_virtual_sink_loopbacks(vs: &VirtualSinkConfig, current_default: Option<&str>) {
     let source_arg = format!("source={}.monitor", vs.name);
     let escaped_label = escape_proplist_value(&vs.label);
@@ -544,7 +590,9 @@ fn load_virtual_sink_loopbacks(vs: &VirtualSinkConfig, current_default: Option<&
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         pactl_run(&arg_refs);
     } else {
-        for output_sink in &vs.outputs {
+        let upmix_active =
+            current_default.is_some_and(|s| s.eq_ignore_ascii_case(UPMIX_SINK_NAME));
+        for output_sink in resolve_fixed_output_sinks(&vs.outputs, upmix_active) {
             let sink_arg = format!("sink={output_sink}");
             let escaped_out = escape_proplist_value(output_sink);
             let props_arg = format!(
@@ -660,9 +708,10 @@ pub fn sync_virtual_sinks(virtual_sinks: &[VirtualSinkConfig]) {
     }
 }
 
-/// Rebind all dynamic MidiKontrol loopbacks to the current system default sink.
+/// Rebind all dynamic MidiKontrol loopbacks to the current system default sink,
+/// and redirect fixed 5.1 virtual-sink loopbacks to/from `Stereo_to_5.1` when 5.1 Upmix toggles.
 ///
-/// Reloads only dynamic `module-loopback` instances whose `sink=` differs from `default_sink`
+/// Reloads only `module-loopback` instances whose `sink=` differs from the desired target
 /// (the underlying `module-null-sink` stays alive so playing apps remain seamlessly connected).
 /// This guarantees immediate live audio switching in PipeWire even while streams are active.
 pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig]) {
@@ -680,30 +729,49 @@ pub fn reroute_dynamic_loopbacks_to_default(virtual_sinks: &[VirtualSinkConfig])
         .map(|out| parse_short_modules(&out))
         .unwrap_or_default();
 
-    for vs in virtual_sinks.iter().filter(|v| v.is_dynamic()) {
-        let matching: Vec<&ModuleInfo> = modules
-            .iter()
-            .filter(|m| {
-                m.name == "module-loopback"
-                    && loopback_matches_virtual_sink(&m.args, &vs.name)
-                    && m.args.contains("midikontrol.routing=dynamic")
-            })
-            .collect();
+    let upmix_active = default_sink.eq_ignore_ascii_case(UPMIX_SINK_NAME);
 
-        let already_on_default = matching.len() == 1
-            && matching
+    for vs in virtual_sinks {
+        if vs.is_dynamic() {
+            let matching: Vec<&ModuleInfo> = modules
                 .iter()
-                .all(|m| extract_arg_value(&m.args, "sink") == Some(default_sink.as_str()));
+                .filter(|m| {
+                    m.name == "module-loopback"
+                        && loopback_matches_virtual_sink(&m.args, &vs.name)
+                        && m.args.contains("midikontrol.routing=dynamic")
+                })
+                .collect();
 
-        if already_on_default {
-            continue;
-        }
+            if loaded_loopbacks_match_sinks(&matching, &[default_sink.as_str()]) {
+                continue;
+            }
 
-        for m in matching {
-            let id_str = m.id.to_string();
-            pactl_run(&["unload-module", &id_str]);
+            for m in matching {
+                let id_str = m.id.to_string();
+                pactl_run(&["unload-module", &id_str]);
+            }
+            load_virtual_sink_loopbacks(vs, Some(&default_sink));
+        } else if vs.outputs.iter().any(|o| is_surround_51_sink(o)) {
+            let desired_sinks = resolve_fixed_output_sinks(&vs.outputs, upmix_active);
+            let matching: Vec<&ModuleInfo> = modules
+                .iter()
+                .filter(|m| {
+                    m.name == "module-loopback"
+                        && loopback_matches_virtual_sink(&m.args, &vs.name)
+                        && m.args.contains("midikontrol.routing=fixed")
+                })
+                .collect();
+
+            if loaded_loopbacks_match_sinks(&matching, &desired_sinks) {
+                continue;
+            }
+
+            for m in matching {
+                let id_str = m.id.to_string();
+                pactl_run(&["unload-module", &id_str]);
+            }
+            load_virtual_sink_loopbacks(vs, Some(&default_sink));
         }
-        load_virtual_sink_loopbacks(vs, Some(&default_sink));
     }
 }
 
@@ -1152,5 +1220,79 @@ alsa_output.usb:playback_FL
             select_default_sink("alsa_output.pci.analog-stereo", sinks, &order, &excluded, false),
             Some("alsa_output.usb.analog-stereo".to_string())
         );
+    }
+
+    #[test]
+    fn test_resolve_fixed_output_sinks_with_upmix() {
+        let only_51 = vec![SURROUND_51_SINK_NAME.to_string()];
+        assert_eq!(
+            resolve_fixed_output_sinks(&only_51, false),
+            vec![SURROUND_51_SINK_NAME]
+        );
+        assert_eq!(
+            resolve_fixed_output_sinks(&only_51, true),
+            vec![UPMIX_SINK_NAME]
+        );
+
+        let mixed = vec![
+            "alsa_output.usb.analog-stereo".to_string(),
+            SURROUND_51_SINK_NAME.to_string(),
+        ];
+        assert_eq!(
+            resolve_fixed_output_sinks(&mixed, false),
+            vec!["alsa_output.usb.analog-stereo", SURROUND_51_SINK_NAME]
+        );
+        assert_eq!(
+            resolve_fixed_output_sinks(&mixed, true),
+            vec!["alsa_output.usb.analog-stereo", UPMIX_SINK_NAME]
+        );
+
+        let headphones_only = vec!["alsa_output.usb.analog-stereo".to_string()];
+        assert_eq!(
+            resolve_fixed_output_sinks(&headphones_only, true),
+            vec!["alsa_output.usb.analog-stereo"]
+        );
+
+        let dedup = vec![
+            SURROUND_51_SINK_NAME.to_string(),
+            UPMIX_SINK_NAME.to_string(),
+        ];
+        assert_eq!(resolve_fixed_output_sinks(&dedup, true), vec![UPMIX_SINK_NAME]);
+    }
+
+    #[test]
+    fn test_loaded_loopbacks_match_sinks() {
+        let m1 = ModuleInfo {
+            id: 1,
+            name: "module-loopback".to_string(),
+            args: format!(
+                "source=mk_musik.monitor sink={SURROUND_51_SINK_NAME} midikontrol.loopback=mk_musik midikontrol.routing=fixed"
+            ),
+        };
+        let m2 = ModuleInfo {
+            id: 2,
+            name: "module-loopback".to_string(),
+            args: "source=mk_musik.monitor sink=alsa_output.usb.analog-stereo midikontrol.loopback=mk_musik midikontrol.routing=fixed"
+                .to_string(),
+        };
+        let m_upmix = ModuleInfo {
+            id: 3,
+            name: "module-loopback".to_string(),
+            args: format!(
+                "source=mk_musik.monitor sink={UPMIX_SINK_NAME} midikontrol.loopback=mk_musik midikontrol.routing=fixed"
+            ),
+        };
+
+        assert!(loaded_loopbacks_match_sinks(&[&m1], &[SURROUND_51_SINK_NAME]));
+        assert!(!loaded_loopbacks_match_sinks(&[&m1], &[UPMIX_SINK_NAME]));
+        assert!(loaded_loopbacks_match_sinks(&[&m_upmix], &[UPMIX_SINK_NAME]));
+        assert!(loaded_loopbacks_match_sinks(
+            &[&m1, &m2],
+            &["alsa_output.usb.analog-stereo", SURROUND_51_SINK_NAME]
+        ));
+        assert!(!loaded_loopbacks_match_sinks(
+            &[&m1, &m2],
+            &["alsa_output.usb.analog-stereo", UPMIX_SINK_NAME]
+        ));
     }
 }
