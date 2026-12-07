@@ -10,18 +10,16 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use midir::MidiOutputConnection;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::midi;
+use crate::midi::{self, SharedMidiOut};
 
 pub const DEFAULT_BLINK_INTERVAL_MS: u64 = 250;
 pub const MIN_BLINK_INTERVAL_MS: u64 = 40;
 pub const MAX_BLINK_INTERVAL_MS: u64 = 10_000;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-type SharedMidiOut = Arc<Mutex<MidiOutputConnection>>;
 type SharedConfig = Arc<RwLock<Config>>;
 
 #[must_use]
@@ -365,8 +363,10 @@ fn restore_cleared_leds(
         .map(|cfg| ids.iter().map(|&id| (id, cfg.is_static_led(id))).collect())
         .unwrap_or_else(|| ids.iter().map(|&id| (id, false)).collect());
 
-    if let Ok(mut guard) = conn.lock() {
-        midi::apply_led_states(&mut guard, &restore);
+    if let Ok(mut guard) = conn.lock()
+        && let Some(out) = guard.as_mut()
+    {
+        midi::apply_led_states(out, &restore);
     }
     let _ = sync_tx.send(());
 }
@@ -452,8 +452,9 @@ fn spawn_override_animator(
 
             if !updates.is_empty()
                 && let Ok(mut guard) = conn.lock()
+                && let Some(out) = guard.as_mut()
             {
-                midi::apply_led_states(&mut guard, &updates);
+                midi::apply_led_states(out, &updates);
             }
 
             if !expired.is_empty() {
@@ -479,8 +480,10 @@ fn handle_request(
         } => match led.resolve() {
             Ok(led_id) => {
                 let initial_on = overrides.set(led_id, mode, interval_ms, ttl_ms);
-                if let Ok(mut guard) = conn.lock() {
-                    midi::set_led(&mut guard, led_id, initial_on);
+                if let Ok(mut guard) = conn.lock()
+                    && let Some(out) = guard.as_mut()
+                {
+                    midi::set_led(out, led_id, initial_on);
                 }
                 ApiResponse::ok()
             }

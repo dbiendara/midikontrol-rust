@@ -1,11 +1,23 @@
 use midir::{Ignore, MidiInput, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
+use std::collections::HashSet;
+use std::fs;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use crate::audio;
 use crate::config::{Config, Mapping, MediaAction};
+
+pub type SharedMidiOut = Arc<Mutex<Option<MidiOutputConnection>>>;
+
+pub const MIDI_IN_CLIENT_NAME: &str = "Midicontrol-In";
+pub const MIDI_OUT_CLIENT_NAME: &str = "Midicontrol-Out";
+pub const MIDI_IN_PORT_NAME: &str = "midicontrol-input";
+pub const MIDI_OUT_PORT_NAME: &str = "midicontrol-leds";
+pub const NANO_DEVICE_NAME: &str = "nanoKONTROL2";
+const ALSA_SEQ_CLIENTS_PATH: &str = "/proc/asound/seq/clients";
 
 pub const NANO_LEDS: &[u8] = &[
     32, 33, 34, 35, 36, 37, 38, 39,
@@ -119,16 +131,96 @@ pub fn find_nano_ports(
     let in_port = midi_in.ports().into_iter().find(|p| {
         midi_in
             .port_name(p)
-            .is_ok_and(|n| n.contains("nanoKONTROL2"))
+            .is_ok_and(|n| n.contains(NANO_DEVICE_NAME))
     })?;
 
     let out_port = midi_out.ports().into_iter().find(|p| {
         midi_out
             .port_name(p)
-            .is_ok_and(|n| n.contains("nanoKONTROL2"))
+            .is_ok_and(|n| n.contains(NANO_DEVICE_NAME))
     })?;
 
     Some((in_port, out_port))
+}
+
+fn parse_seq_client_header(line: &str) -> Option<(u32, &str)> {
+    let rest = line.strip_prefix("Client")?;
+    let (id_part, after_colon) = rest.split_once(':')?;
+    let id = id_part.trim().parse::<u32>().ok()?;
+    let after_quote = after_colon.split_once('"')?.1;
+    let name = after_quote.split_once('"')?.0;
+    Some((id, name))
+}
+
+fn parse_seq_client_ids(list: &str, out: &mut HashSet<u32>) {
+    for token in list.split([',', ' ', '\t']) {
+        if let Some((client_str, _)) = token.split_once(':')
+            && let Ok(id) = client_str.parse::<u32>()
+        {
+            out.insert(id);
+        }
+    }
+}
+
+/// Inspect `/proc/asound/seq/clients` content to verify that both `Midicontrol-In`
+/// and `Midicontrol-Out` still have active ALSA sequencer subscriptions to `nanoKONTROL2`.
+#[must_use]
+pub fn is_alsa_seq_connected(proc_clients: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum ActiveClient {
+        Other,
+        MidiIn,
+        MidiOut,
+    }
+
+    let mut nano_clients = HashSet::new();
+    let mut in_connected_from = HashSet::new();
+    let mut out_connecting_to = HashSet::new();
+    let mut current = ActiveClient::Other;
+
+    for line in proc_clients.lines() {
+        if let Some((id, name)) = parse_seq_client_header(line) {
+            if name.contains(NANO_DEVICE_NAME) {
+                nano_clients.insert(id);
+            }
+            current = if name == MIDI_IN_CLIENT_NAME {
+                ActiveClient::MidiIn
+            } else if name == MIDI_OUT_CLIENT_NAME {
+                ActiveClient::MidiOut
+            } else {
+                ActiveClient::Other
+            };
+            continue;
+        }
+
+        let trimmed = line.trim();
+        match current {
+            ActiveClient::MidiIn => {
+                if let Some(rest) = trimmed.strip_prefix("Connected From:") {
+                    parse_seq_client_ids(rest, &mut in_connected_from);
+                }
+            }
+            ActiveClient::MidiOut => {
+                if let Some(rest) = trimmed.strip_prefix("Connecting To:") {
+                    parse_seq_client_ids(rest, &mut out_connecting_to);
+                }
+            }
+            ActiveClient::Other => {}
+        }
+    }
+
+    !nano_clients.is_empty()
+        && in_connected_from.iter().any(|id| nano_clients.contains(id))
+        && out_connecting_to.iter().any(|id| nano_clients.contains(id))
+}
+
+/// Read `/proc/asound/seq/clients` to check whether ALSA MIDI subscriptions are still active.
+/// Returns `None` if the proc file is unavailable (e.g. non-Linux systems).
+#[must_use]
+pub fn check_alsa_seq_connected() -> Option<bool> {
+    fs::read_to_string(ALSA_SEQ_CLIENTS_PATH)
+        .ok()
+        .map(|content| is_alsa_seq_connected(&content))
 }
 
 #[cfg(test)]
@@ -170,5 +262,77 @@ mod tests {
         // Rec buttons (CC 64..=71): lit when Monitor is ON, off when Monitor is OFF
         assert!(!monitor_led_state(64, false));
         assert!(monitor_led_state(64, true));
+    }
+
+    #[test]
+    fn test_is_alsa_seq_connected_healthy() {
+        let sample = "\
+Client  28 : \"nanoKONTROL2\" [Kernel Legacy]
+  Port   0 : \"nanoKONTROL2 _ CTRL\" (RWeX) [In/Out]
+    Connecting To: 128:0
+    Connected From: 129:0[r:0]
+Client 128 : \"Midicontrol-In\" [User Legacy]
+  Port   0 : \"midicontrol-input\" (-We-) [Out]
+    Connected From: 28:0
+Client 129 : \"Midicontrol-Out\" [User Legacy]
+  Port   0 : \"midicontrol-leds\" (R-e-) [In]
+    Connecting To: 28:0[r:0]
+";
+        assert!(is_alsa_seq_connected(sample));
+    }
+
+    #[test]
+    fn test_is_alsa_seq_connected_after_usb_reset() {
+        // After USB disconnect + re-enumeration, nanoKONTROL2 exists again,
+        // but Midicontrol-In / Midicontrol-Out lost their subscriptions.
+        let sample = "\
+Client  28 : \"nanoKONTROL2\" [Kernel Legacy]
+  Port   0 : \"nanoKONTROL2 _ CTRL\" (RWeX) [In/Out]
+Client 128 : \"Midicontrol-In\" [User Legacy]
+  Port   0 : \"midicontrol-input\" (-We-) [Out]
+Client 129 : \"Midicontrol-Out\" [User Legacy]
+  Port   0 : \"midicontrol-leds\" (R-e-) [In]
+";
+        assert!(!is_alsa_seq_connected(sample));
+    }
+
+    #[test]
+    fn test_is_alsa_seq_connected_partial_or_wrong_client() {
+        let only_in = "\
+Client  28 : \"nanoKONTROL2\" [Kernel Legacy]
+  Port   0 : \"nanoKONTROL2 _ CTRL\" (RWeX) [In/Out]
+Client 128 : \"Midicontrol-In\" [User Legacy]
+  Port   0 : \"midicontrol-input\" (-We-) [Out]
+    Connected From: 28:0
+Client 129 : \"Midicontrol-Out\" [User Legacy]
+  Port   0 : \"midicontrol-leds\" (R-e-) [In]
+";
+        assert!(!is_alsa_seq_connected(only_in));
+
+        let wrong_target = "\
+Client  14 : \"Midi Through\" [Kernel Legacy]
+Client  28 : \"nanoKONTROL2\" [Kernel Legacy]
+Client 128 : \"Midicontrol-In\" [User Legacy]
+  Port   0 : \"midicontrol-input\" (-We-) [Out]
+    Connected From: 14:0
+Client 129 : \"Midicontrol-Out\" [User Legacy]
+  Port   0 : \"midicontrol-leds\" (R-e-) [In]
+    Connecting To: 14:0
+";
+        assert!(!is_alsa_seq_connected(wrong_target));
+    }
+
+    #[test]
+    fn test_is_alsa_seq_connected_multiple_subscriptions() {
+        let sample = "\
+Client  28 : \"nanoKONTROL2\" [Kernel Legacy]
+Client 128 : \"Midicontrol-In\" [User Legacy]
+  Port   0 : \"midicontrol-input\" (-We-) [Out]
+    Connected From: 14:0, 28:0
+Client 129 : \"Midicontrol-Out\" [User Legacy]
+  Port   0 : \"midicontrol-leds\" (R-e-) [In]
+    Connecting To: 14:0, 28:0[r:0]
+";
+        assert!(is_alsa_seq_connected(sample));
     }
 }

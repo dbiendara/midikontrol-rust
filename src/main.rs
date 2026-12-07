@@ -15,15 +15,18 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use midir::{MidiInput, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
+use midir::{
+    MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort,
+};
 use zbus::blocking::Connection;
 
 use config::{Config, Mapping, MediaAction, SoloTarget};
 use dbus::{DbusClient, LoginManagerProxyBlocking};
 use led_api::{LedOverrides, SharedLedOverrides};
-use midi::{CC_STATUS_BYTE, midi_to_volume};
+use midi::{CC_STATUS_BYTE, SharedMidiOut, midi_to_volume};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const MIDI_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const LED_SYNC_DEBOUNCE: Duration = Duration::from_millis(100);
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const WAKEUP_SYNC_DELAY: Duration = Duration::from_secs(2);
@@ -34,10 +37,15 @@ const ROUTING_BLINK_INTERVAL: Duration = Duration::from_millis(140);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SELF_SAVE_IGNORE_WINDOW: Duration = Duration::from_millis(1200);
 
-type SharedMidiOut = Arc<Mutex<MidiOutputConnection>>;
 type SharedConfig = Arc<RwLock<Config>>;
 type SharedRouting = Arc<Mutex<RoutingState>>;
 type SharedSaveStamp = Arc<Mutex<Option<Instant>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectReason {
+    Wakeup,
+    Disconnected,
+}
 
 #[derive(Debug, Clone)]
 struct RoutingPick {
@@ -80,8 +88,9 @@ impl RoutingState {
 }
 
 fn connect_nanokontrol() -> (MidiInput, MidiOutput, MidiInputPort, MidiOutputPort) {
+    let mut logged_waiting = false;
     loop {
-        let mut midi_in = match MidiInput::new("Midicontrol-In") {
+        let mut midi_in = match MidiInput::new(midi::MIDI_IN_CLIENT_NAME) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("Fehler beim Initialisieren von MidiInput: {e}. Warte...");
@@ -90,7 +99,7 @@ fn connect_nanokontrol() -> (MidiInput, MidiOutput, MidiInputPort, MidiOutputPor
             }
         };
 
-        let midi_out = match MidiOutput::new("Midicontrol-Out") {
+        let midi_out = match MidiOutput::new(midi::MIDI_OUT_CLIENT_NAME) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("Fehler beim Initialisieren von MidiOutput: {e}. Warte...");
@@ -104,8 +113,98 @@ fn connect_nanokontrol() -> (MidiInput, MidiOutput, MidiInputPort, MidiOutputPor
             return (midi_in, midi_out, in_port, out_port);
         }
 
-        println!("Warte auf nanoKONTROL2 Controller...");
+        if !logged_waiting {
+            println!("Warte auf nanoKONTROL2 Controller...");
+            logged_waiting = true;
+        }
         thread::sleep(RECONNECT_DELAY);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn establish_midi_connections(
+    config: &SharedConfig,
+    last_self_save: &SharedSaveStamp,
+    routing: &SharedRouting,
+    led_overrides: &SharedLedOverrides,
+    shared_conn: &SharedMidiOut,
+    dbus_client: &Arc<DbusClient>,
+    sync_tx: &Sender<()>,
+) -> (MidiInputConnection<()>, MidiOutputConnection) {
+    loop {
+        let (midi_in, midi_out, in_port, out_port) = connect_nanokontrol();
+        let conn_out = match midi_out.connect(&out_port, midi::MIDI_OUT_PORT_NAME) {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!("Fehler beim Verbinden von MidiOutput: {err}. Versuche erneut...");
+                thread::sleep(RECONNECT_DELAY);
+                continue;
+            }
+        };
+
+        let mut last_vols = HashMap::<u8, i32>::new();
+        let loop_config = Arc::clone(config);
+        let loop_save = Arc::clone(last_self_save);
+        let loop_routing = Arc::clone(routing);
+        let loop_overrides = Arc::clone(led_overrides);
+        let loop_conn = Arc::clone(shared_conn);
+        let loop_dbus = Arc::clone(dbus_client);
+        let loop_sync = sync_tx.clone();
+
+        match midi_in.connect(
+            &in_port,
+            midi::MIDI_IN_PORT_NAME,
+            move |_, message, ()| {
+                if message.len() < 3 || message[0] != CC_STATUS_BYTE {
+                    return;
+                }
+                handle_midi_cc(
+                    message[1],
+                    message[2],
+                    &loop_config,
+                    &loop_save,
+                    &loop_routing,
+                    &loop_overrides,
+                    &loop_conn,
+                    &loop_dbus,
+                    &mut last_vols,
+                    &loop_sync,
+                );
+            },
+            (),
+        ) {
+            Ok(conn_in) => return (conn_in, conn_out),
+            Err(err) => {
+                eprintln!("Fehler beim Verbinden von MidiInput: {err}. Versuche erneut...");
+                drop(conn_out);
+                thread::sleep(RECONNECT_DELAY);
+            }
+        }
+    }
+}
+
+fn sync_leds_after_connect(
+    conn: &SharedMidiOut,
+    config: &SharedConfig,
+    led_overrides: &SharedLedOverrides,
+    flash: bool,
+) {
+    let Some(cfg_snapshot) = config.read().ok().map(|guard| guard.clone()) else {
+        return;
+    };
+    let states: Vec<(u8, bool)> = midi::collect_led_states(&cfg_snapshot)
+        .into_iter()
+        .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
+        .collect();
+    let override_states = led_overrides.current_led_states();
+    if let Ok(mut guard) = conn.lock()
+        && let Some(out) = guard.as_mut()
+    {
+        if flash {
+            midi::flash_all_leds(out);
+        }
+        midi::apply_led_states(out, &states);
+        midi::apply_led_states(out, &override_states);
     }
 }
 
@@ -130,52 +229,66 @@ fn spawn_led_sync_worker(
                 .into_iter()
                 .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
                 .collect();
-            if let Ok(mut guard) = conn.lock() {
-                midi::apply_led_states(&mut guard, &states);
+            if let Ok(mut guard) = conn.lock()
+                && let Some(out) = guard.as_mut()
+            {
+                midi::apply_led_states(out, &states);
             }
         }
     });
     tx
 }
 
-fn spawn_sleep_monitor(
-    conn: SharedMidiOut,
-    config: SharedConfig,
-    led_overrides: SharedLedOverrides,
-) {
+fn spawn_sleep_monitor(config: SharedConfig, reconnect_tx: Sender<ReconnectReason>) {
     thread::spawn(move || {
-        let Ok(system_bus) = Connection::system() else {
-            return;
-        };
-        let Ok(proxy) = LoginManagerProxyBlocking::new(&system_bus) else {
-            return;
-        };
-        let Ok(signals) = proxy.receive_prepare_for_sleep() else {
-            return;
-        };
+        loop {
+            let system_bus = match Connection::system() {
+                Ok(bus) => bus,
+                Err(err) => {
+                    eprintln!("Warnung: System-D-Bus für Sleep-Monitor nicht erreichbar: {err}");
+                    thread::sleep(RECONNECT_DELAY);
+                    continue;
+                }
+            };
+            let proxy = match LoginManagerProxyBlocking::new(&system_bus) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Warnung: login1-Proxy konnte nicht erstellt werden: {err}");
+                    thread::sleep(RECONNECT_DELAY);
+                    continue;
+                }
+            };
+            let signals = match proxy.receive_prepare_for_sleep() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Warnung: PrepareForSleep-Signal konnte nicht abonniert werden: {err}");
+                    thread::sleep(RECONNECT_DELAY);
+                    continue;
+                }
+            };
 
-        for signal in signals {
-            if let Ok(args) = signal.args()
-                && !args.sleep
-            {
-                thread::sleep(WAKEUP_SYNC_DELAY);
-                let cfg_snapshot = match config.read() {
-                    Ok(guard) => guard.clone(),
-                    Err(_) => continue,
-                };
-                audio::sync_virtual_sinks(&cfg_snapshot.virtual_sinks);
-                audio::sync_monitor_bus(cfg_snapshot.has_monitor_mappings());
-                let states: Vec<(u8, bool)> = midi::collect_led_states(&cfg_snapshot)
-                    .into_iter()
-                    .filter(|(led_id, _)| !led_overrides.is_overridden(*led_id))
-                    .collect();
-                let override_states = led_overrides.current_led_states();
-                if let Ok(mut guard) = conn.lock() {
-                    midi::flash_all_leds(&mut guard);
-                    midi::apply_led_states(&mut guard, &states);
-                    midi::apply_led_states(&mut guard, &override_states);
+            for signal in signals {
+                if let Ok(args) = signal.args()
+                    && !args.sleep
+                {
+                    println!(
+                        "System aus Standby aufgewacht – synchronisiere Audio & verbinde MIDI neu..."
+                    );
+                    thread::sleep(WAKEUP_SYNC_DELAY);
+                    if let Ok(cfg_snapshot) = config.read().map(|guard| guard.clone()) {
+                        audio::sync_virtual_sinks(&cfg_snapshot.virtual_sinks);
+                        audio::sync_monitor_bus(cfg_snapshot.has_monitor_mappings());
+                        audio::sync_active_source_monitors(
+                            &cfg_snapshot.configured_source_monitors(),
+                            &cfg_snapshot.virtual_sinks,
+                        );
+                    }
+                    let _ = reconnect_tx.send(ReconnectReason::Wakeup);
                 }
             }
+
+            eprintln!("Warnung: Sleep-Monitor Signal-Stream beendet. Verbinde neu...");
+            thread::sleep(RECONNECT_DELAY);
         }
     });
 }
@@ -264,8 +377,9 @@ fn spawn_blink_monitor(
 
                 if !updates.is_empty()
                     && let Ok(mut guard) = conn.lock()
+                    && let Some(out) = guard.as_mut()
                 {
-                    midi::apply_led_states(&mut guard, &updates);
+                    midi::apply_led_states(out, &updates);
                 }
             }
 
@@ -556,8 +670,10 @@ fn spawn_routing_blink(
                 break;
             }
 
-            if let Ok(mut midi_out) = conn.lock() {
-                midi::apply_led_states(&mut midi_out, &[(solo_cc, on)]);
+            if let Ok(mut midi_out) = conn.lock()
+                && let Some(out) = midi_out.as_mut()
+            {
+                midi::apply_led_states(out, &[(solo_cc, on)]);
             }
             on = !on;
             thread::sleep(ROUTING_BLINK_INTERVAL);
@@ -891,8 +1007,9 @@ fn handle_midi_cc(
                 audio::toggle_source_monitor(&target, monitor_sink.as_deref(), &virtual_sinks);
             if !led_overrides.is_overridden(id)
                 && let Ok(mut guard) = conn.lock()
+                && let Some(out) = guard.as_mut()
             {
-                midi::set_led(&mut guard, id, midi::monitor_led_state(id, active));
+                midi::set_led(out, id, midi::monitor_led_state(id, active));
             }
             osd::trigger_source_monitor(
                 &target,
@@ -965,8 +1082,9 @@ fn handle_midi_cc(
 
                             if !overrides_clone.is_overridden(id)
                                 && let Ok(mut guard) = conn_clone.lock()
+                                && let Some(out) = guard.as_mut()
                             {
-                                midi::set_led(&mut guard, id, active);
+                                midi::set_led(out, id, active);
                             }
                             osd::trigger_upmix_toggle(active, &target_sink, &label);
                             let _ = sync_clone.send(());
@@ -990,8 +1108,9 @@ fn handle_midi_cc(
                     .is_some_and(|s| !s.trim().is_empty())
                     && !led_overrides.is_overridden(id)
                     && let Ok(mut guard) = conn.lock()
+                    && let Some(out) = guard.as_mut()
                 {
-                    midi::set_led(&mut guard, id, true);
+                    midi::set_led(out, id, true);
                 }
                 if let Some(lbl) = label
                     && !lbl.trim().is_empty()
@@ -1004,8 +1123,10 @@ fn handle_midi_cc(
                 spawn_shell_command(rel);
                 if !led_overrides.is_overridden(id) {
                     let is_static = config.read().ok().is_some_and(|cfg| cfg.is_static_led(id));
-                    if let Ok(mut guard) = conn.lock() {
-                        midi::set_led(&mut guard, id, is_static);
+                    if let Ok(mut guard) = conn.lock()
+                        && let Some(out) = guard.as_mut()
+                    {
+                        midi::set_led(out, id, is_static);
                     }
                 }
             }
@@ -1074,24 +1195,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let (midi_in, midi_out, in_port, out_port) = connect_nanokontrol();
-    let conn_out = midi_out.connect(&out_port, "midicontrol-leds")?;
-    let shared_conn = Arc::new(Mutex::new(conn_out));
-
-    // Initial LED animation and sync
-    if let Ok(cfg_guard) = config.read() {
-        let states = midi::collect_led_states(&cfg_guard);
-        if let Ok(mut guard) = shared_conn.lock() {
-            midi::flash_all_leds(&mut guard);
-            midi::apply_led_states(&mut guard, &states);
-        }
-    }
-
+    let shared_conn: SharedMidiOut = Arc::new(Mutex::new(None));
     let sync_tx = spawn_led_sync_worker(
         Arc::clone(&shared_conn),
         Arc::clone(&config),
         Arc::clone(&led_overrides),
     );
+    let (reconnect_tx, reconnect_rx) = mpsc::channel::<ReconnectReason>();
+
+    let (mut conn_in, conn_out) = establish_midi_connections(
+        &config,
+        &last_self_save,
+        &routing,
+        &led_overrides,
+        &shared_conn,
+        &dbus_client,
+        &sync_tx,
+    );
+    if let Ok(mut guard) = shared_conn.lock() {
+        *guard = Some(conn_out);
+    }
+
+    // Initial LED animation and sync
+    sync_leds_after_connect(&shared_conn, &config, &led_overrides, true);
+
     led_api::spawn_api_server(
         Arc::clone(&led_overrides),
         Arc::clone(&shared_conn),
@@ -1104,11 +1231,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Arc::clone(&routing),
         Arc::clone(&led_overrides),
     );
-    spawn_sleep_monitor(
-        Arc::clone(&shared_conn),
-        Arc::clone(&config),
-        Arc::clone(&led_overrides),
-    );
+    spawn_sleep_monitor(Arc::clone(&config), reconnect_tx);
     spawn_pulse_monitor(sync_tx.clone(), Arc::clone(&config));
     spawn_config_watcher(
         Arc::clone(&config),
@@ -1116,40 +1239,64 @@ fn main() -> Result<(), Box<dyn Error>> {
         Arc::clone(&last_self_save),
     );
 
-    let mut last_vols = HashMap::<u8, i32>::new();
-    let loop_config = Arc::clone(&config);
-    let loop_save = Arc::clone(&last_self_save);
-    let loop_routing = Arc::clone(&routing);
-    let loop_overrides = Arc::clone(&led_overrides);
-    let loop_conn = Arc::clone(&shared_conn);
-    let loop_dbus = Arc::clone(&dbus_client);
-
-    let _conn_in = midi_in.connect(
-        &in_port,
-        "midicontrol-input",
-        move |_, message, ()| {
-            if message.len() < 3 || message[0] != CC_STATUS_BYTE {
-                return;
-            }
-            handle_midi_cc(
-                message[1],
-                message[2],
-                &loop_config,
-                &loop_save,
-                &loop_routing,
-                &loop_overrides,
-                &loop_conn,
-                &loop_dbus,
-                &mut last_vols,
-                &sync_tx,
-            );
-        },
-        (),
-    )?;
-
     println!("System aktiv. Monitoring läuft...");
     loop {
-        thread::park();
+        let reason = match reconnect_rx.recv_timeout(MIDI_HEALTH_CHECK_INTERVAL) {
+            Ok(reason) => Some(reason),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if midi::check_alsa_seq_connected() == Some(false) {
+                    Some(ReconnectReason::Disconnected)
+                } else {
+                    None
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        };
+
+        let Some(reason) = reason else {
+            continue;
+        };
+
+        match reason {
+            ReconnectReason::Wakeup => {
+                println!("Baue MIDI-Verbindung nach Standby neu auf...");
+            }
+            ReconnectReason::Disconnected => {
+                eprintln!(
+                    "Warnung: MIDI-Verbindung zu nanoKONTROL2 verloren (USB-Reset/Disconnect). Verbinde neu..."
+                );
+            }
+        }
+
+        // Tear down stale ALSA sequencer clients before establishing fresh connections
+        drop(conn_in);
+        if let Ok(mut guard) = shared_conn.lock() {
+            *guard = None;
+        }
+
+        while reconnect_rx.try_recv().is_ok() {}
+
+        let (new_in, new_out) = establish_midi_connections(
+            &config,
+            &last_self_save,
+            &routing,
+            &led_overrides,
+            &shared_conn,
+            &dbus_client,
+            &sync_tx,
+        );
+        conn_in = new_in;
+        if let Ok(mut guard) = shared_conn.lock() {
+            *guard = Some(new_out);
+        }
+
+        sync_leds_after_connect(
+            &shared_conn,
+            &config,
+            &led_overrides,
+            reason == ReconnectReason::Wakeup,
+        );
+        println!("MIDI-Verbindung zu nanoKONTROL2 wiederhergestellt.");
     }
 }
 

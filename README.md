@@ -29,7 +29,7 @@ MidiKontrol-Rust is a specialized Rust daemon designed to interface a **KORG nan
   - **Dynamic Ordering:** Automatically reads `~/.config/midicontrol/config.json` and sorts knobs and faders by their MIDI CC IDs.
   - **Auto-Hide:** Smoothly fades out after 3.2 seconds (5 seconds during routing-pick mode) and is completely click-through.
 - **System Integration:**
-  - **Sleep/Wake Support:** Automatically re-syncs virtual sinks and LED states when the system wakes from sleep using `zbus` (`login1`).
+  - **Sleep/Wake & USB Hotplug Reconnect:** Automatically rebuilds MIDI Input/Output connections and re-syncs virtual sinks, monitor routes, and LED states on wake from sleep (`login1`) as well as whenever ALSA sequencer subscriptions drop after a USB reset or disconnect.
   - **Real-time Monitoring:** Listens via `pactl subscribe` for mute changes, default sink switches, and newly spawned app streams.
 
 ## Prerequisites
