@@ -48,6 +48,14 @@ pub fn midi_to_volume(value: u8) -> i32 {
     }
 }
 
+pub fn with_midi_out(conn: &SharedMidiOut, f: impl FnOnce(&mut MidiOutputConnection)) {
+    if let Ok(mut guard) = conn.lock()
+        && let Some(out) = guard.as_mut()
+    {
+        f(out);
+    }
+}
+
 pub fn send_cc(conn: &mut MidiOutputConnection, cc: u8, val: u8) {
     let _ = conn.send(&[CC_STATUS_BYTE, cc, val]);
 }
@@ -77,7 +85,7 @@ pub fn flash_all_leds(conn: &mut MidiOutputConnection) {
 /// On other buttons (e.g. Rec CC 64..=71), the LED lights up while Monitor is ON.
 #[must_use]
 pub const fn monitor_led_state(cc: u8, active: bool) -> bool {
-    if cc >= 48 && cc <= 55 {
+    if matches!(cc, 48..=55) {
         !active
     } else {
         active

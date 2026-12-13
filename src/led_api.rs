@@ -36,6 +36,16 @@ pub fn socket_path() -> PathBuf {
     socket_path_in(&base)
 }
 
+fn validate_led_cc(cc: u8) -> Result<u8, String> {
+    if midi::NANO_LEDS.contains(&cc) {
+        Ok(cc)
+    } else {
+        Err(format!(
+            "CC {cc} hat auf dem nanoKONTROL2 keine steuerbare LED."
+        ))
+    }
+}
+
 /// Resolve a button name (e.g. `"rec"`, `"play"`, `"s1"`, `"m4"`, `"r8"`) or numeric CC ID
 /// to a valid nanoKONTROL2 LED CC ID.
 pub fn parse_led_id(input: &str) -> Result<u8, String> {
@@ -60,13 +70,7 @@ pub fn parse_led_id(input: &str) -> Result<u8, String> {
         }
     };
 
-    if midi::NANO_LEDS.contains(&cc) {
-        Ok(cc)
-    } else {
-        Err(format!(
-            "CC {cc} hat auf dem nanoKONTROL2 keine steuerbare LED."
-        ))
-    }
+    validate_led_cc(cc)
 }
 
 fn parse_channel_button(s: &str) -> Option<u8> {
@@ -119,6 +123,17 @@ pub enum LedMode {
     Blink,
 }
 
+impl LedMode {
+    fn from_cli_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            "blink" => Some(Self::Blink),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum LedTarget {
@@ -129,15 +144,7 @@ pub enum LedTarget {
 impl LedTarget {
     pub fn resolve(&self) -> Result<u8, String> {
         match self {
-            Self::Id(cc) => {
-                if midi::NANO_LEDS.contains(cc) {
-                    Ok(*cc)
-                } else {
-                    Err(format!(
-                        "CC {cc} hat auf dem nanoKONTROL2 keine steuerbare LED."
-                    ))
-                }
-            }
+            Self::Id(cc) => validate_led_cc(*cc),
             Self::Name(name) => parse_led_id(name),
         }
     }
@@ -240,7 +247,7 @@ impl LedOverrides {
     #[must_use]
     pub fn is_overridden(&self, led_id: u8) -> bool {
         let now = Instant::now();
-        self.inner.lock().ok().is_some_and(|map| {
+        self.inner.lock().is_ok_and(|map| {
             map.get(&led_id)
                 .is_some_and(|e| e.expires_at.is_none_or(|exp| now < exp))
         })
@@ -348,6 +355,13 @@ impl LedOverrides {
 
 pub type SharedLedOverrides = Arc<LedOverrides>;
 
+fn min_deadline(current: &mut Option<Instant>, candidate: Instant) {
+    *current = Some(match *current {
+        Some(cur) => cur.min(candidate),
+        None => candidate,
+    });
+}
+
 fn restore_cleared_leds(
     ids: &[u8],
     conn: &SharedMidiOut,
@@ -357,17 +371,12 @@ fn restore_cleared_leds(
     if ids.is_empty() {
         return;
     }
-    let restore: Vec<(u8, bool)> = config
-        .read()
-        .ok()
-        .map(|cfg| ids.iter().map(|&id| (id, cfg.is_static_led(id))).collect())
-        .unwrap_or_else(|| ids.iter().map(|&id| (id, false)).collect());
+    let restore: Vec<(u8, bool)> = config.read().map_or_else(
+        |_| ids.iter().map(|&id| (id, false)).collect(),
+        |cfg| ids.iter().map(|&id| (id, cfg.is_static_led(id))).collect(),
+    );
 
-    if let Ok(mut guard) = conn.lock()
-        && let Some(out) = guard.as_mut()
-    {
-        midi::apply_led_states(out, &restore);
-    }
+    midi::with_midi_out(conn, |out| midi::apply_led_states(out, &restore));
     let _ = sync_tx.send(());
 }
 
@@ -412,16 +421,10 @@ fn spawn_override_animator(
                                 entry.next_toggle = now + entry.interval;
                                 updates.push((id, entry.current_on));
                             }
-                            next_wake = Some(match next_wake {
-                                Some(cur) => cur.min(entry.next_toggle),
-                                None => entry.next_toggle,
-                            });
+                            min_deadline(&mut next_wake, entry.next_toggle);
                         }
                         if let Some(exp) = entry.expires_at {
-                            next_wake = Some(match next_wake {
-                                Some(cur) => cur.min(exp),
-                                None => exp,
-                            });
+                            min_deadline(&mut next_wake, exp);
                         }
                     }
 
@@ -450,11 +453,8 @@ fn spawn_override_animator(
                 }
             }
 
-            if !updates.is_empty()
-                && let Ok(mut guard) = conn.lock()
-                && let Some(out) = guard.as_mut()
-            {
-                midi::apply_led_states(out, &updates);
+            if !updates.is_empty() {
+                midi::with_midi_out(&conn, |out| midi::apply_led_states(out, &updates));
             }
 
             if !expired.is_empty() {
@@ -480,11 +480,7 @@ fn handle_request(
         } => match led.resolve() {
             Ok(led_id) => {
                 let initial_on = overrides.set(led_id, mode, interval_ms, ttl_ms);
-                if let Ok(mut guard) = conn.lock()
-                    && let Some(out) = guard.as_mut()
-                {
-                    midi::set_led(out, led_id, initial_on);
-                }
+                midi::with_midi_out(conn, |out| midi::set_led(out, led_id, initial_on));
                 ApiResponse::ok()
             }
             Err(err) => ApiResponse::err(err),
@@ -675,21 +671,23 @@ fn print_led_list() {
     }
 }
 
-/// Execute the `midikontrol-rust led ...` CLI subcommand.
-pub fn run_led_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
+enum LedCliAction {
+    Help,
+    List,
+    Request { req: ApiRequest, json_output: bool },
+}
+
+fn parse_led_cli_args(args: &[String]) -> Result<LedCliAction, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        print_led_help();
-        return Ok(());
+        return Ok(LedCliAction::Help);
     };
 
     if matches!(sub, "-h" | "--help" | "help") {
-        print_led_help();
-        return Ok(());
+        return Ok(LedCliAction::Help);
     }
 
     if sub == "list" {
-        print_led_list();
-        return Ok(());
+        return Ok(LedCliAction::List);
     }
 
     let (req, json_output) = match sub {
@@ -699,11 +697,7 @@ pub fn run_led_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| format!("Fehlende LED-Angabe für 'led {sub} <LED>'."))?;
             let led_id = parse_led_id(led_arg)?;
             let (interval_ms, ttl_ms, _) = parse_flags(&args[2..])?;
-            let mode = match sub {
-                "on" => LedMode::On,
-                "off" => LedMode::Off,
-                _ => LedMode::Blink,
-            };
+            let mode = LedMode::from_cli_str(sub).unwrap_or(LedMode::Blink);
             (
                 ApiRequest::Set {
                     led: LedTarget::Id(led_id),
@@ -722,12 +716,8 @@ pub fn run_led_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
                 .get(2)
                 .ok_or("Fehlender Modus für 'led set <LED> <on|off|blink>'.")?;
             let led_id = parse_led_id(led_arg)?;
-            let mode = match mode_arg.to_ascii_lowercase().as_str() {
-                "on" => LedMode::On,
-                "off" => LedMode::Off,
-                "blink" => LedMode::Blink,
-                other => return Err(format!("Ungültiger Modus '{other}' (on|off|blink).").into()),
-            };
+            let mode = LedMode::from_cli_str(mode_arg)
+                .ok_or_else(|| format!("Ungültiger Modus '{mode_arg}' (on|off|blink)."))?;
             let (interval_ms, ttl_ms, _) = parse_flags(&args[3..])?;
             (
                 ApiRequest::Set {
@@ -759,9 +749,25 @@ pub fn run_led_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
         other => {
             return Err(format!(
                 "Unbekannter Unterbefehl 'led {other}'. Nutze 'midikontrol-rust led --help'."
-            )
-            .into());
+            ));
         }
+    };
+
+    Ok(LedCliAction::Request { req, json_output })
+}
+
+/// Execute the `midikontrol-rust led ...` CLI subcommand.
+pub fn run_led_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (req, json_output) = match parse_led_cli_args(args)? {
+        LedCliAction::Help => {
+            print_led_help();
+            return Ok(());
+        }
+        LedCliAction::List => {
+            print_led_list();
+            return Ok(());
+        }
+        LedCliAction::Request { req, json_output } => (req, json_output),
     };
 
     let resp = send_request(&req)?;
@@ -872,5 +878,65 @@ mod tests {
             ApiRequest::Clear { led } => assert_eq!(led.resolve(), Ok(45)),
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn test_parse_led_cli_args() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert!(matches!(parse_led_cli_args(&[]), Ok(LedCliAction::Help)));
+        assert!(matches!(
+            parse_led_cli_args(&to_vec(&["--help"])),
+            Ok(LedCliAction::Help)
+        ));
+        assert!(matches!(
+            parse_led_cli_args(&to_vec(&["list"])),
+            Ok(LedCliAction::List)
+        ));
+
+        match parse_led_cli_args(&to_vec(&["blink", "rec", "-i", "150", "--ttl", "5000"])) {
+            Ok(LedCliAction::Request {
+                req:
+                    ApiRequest::Set {
+                        led: LedTarget::Id(45),
+                        mode: LedMode::Blink,
+                        interval_ms: Some(150),
+                        ttl_ms: Some(5000),
+                    },
+                json_output: false,
+            }) => {}
+            other => panic!("unexpected parse result: {:?}", other.is_ok()),
+        }
+
+        match parse_led_cli_args(&to_vec(&["status", "--json"])) {
+            Ok(LedCliAction::Request {
+                req: ApiRequest::Status,
+                json_output: true,
+            }) => {}
+            _ => panic!("expected status --json"),
+        }
+
+        assert!(parse_led_cli_args(&to_vec(&["set", "rec", "invalid"])).is_err());
+        assert!(parse_led_cli_args(&to_vec(&["blink", "rec", "--interval"])).is_err());
+        assert!(parse_led_cli_args(&to_vec(&["unknown"])).is_err());
+    }
+
+    #[test]
+    fn test_led_overrides_interval_clamping_and_clear_all() {
+        let mgr = LedOverrides::new();
+        mgr.set(45, LedMode::Blink, Some(1), None);
+        mgr.set(41, LedMode::Blink, Some(99_999), None);
+
+        let st = mgr.status();
+        assert_eq!(st.len(), 2);
+        assert_eq!(st[0].led, 41);
+        assert_eq!(st[0].interval_ms, Some(MAX_BLINK_INTERVAL_MS));
+        assert_eq!(st[1].led, 45);
+        assert_eq!(st[1].interval_ms, Some(MIN_BLINK_INTERVAL_MS));
+
+        let mut cleared = mgr.clear_all();
+        cleared.sort_unstable();
+        assert_eq!(cleared, vec![41, 45]);
+        assert!(mgr.status().is_empty());
     }
 }

@@ -103,6 +103,14 @@ fn default_monitor_bus_sink() -> String {
     DEFAULT_MONITOR_BUS_SINK.to_string()
 }
 
+const fn default_slider_max() -> i32 {
+    100
+}
+
+const fn default_slider_debounce_ms() -> u64 {
+    80
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Mapping {
@@ -155,6 +163,21 @@ pub enum Mapping {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    SliderCommand {
+        target: String,
+        #[serde(default)]
+        min: i32,
+        #[serde(default = "default_slider_max")]
+        max: i32,
+        #[serde(default = "default_slider_debounce_ms")]
+        debounce_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        #[serde(default = "default_true")]
+        show_osd: bool,
+    },
 }
 
 impl Mapping {
@@ -183,6 +206,9 @@ pub struct Config {
 const fn default_true() -> bool {
     true
 }
+
+const SOLO_CC_BASE: u8 = 32;
+const SOLO_CC_END: u8 = 39;
 
 impl Config {
     #[must_use]
@@ -280,29 +306,42 @@ impl Config {
     #[cfg(test)]
     #[must_use]
     pub fn virtual_sink_for_solo_cc(&self, cc: u8) -> Option<&str> {
-        if !(32..=39).contains(&cc) || self.mappings.contains_key(&cc) {
-            return None;
-        }
-        let fader_cc = cc - 32;
+        let fader_cc = self.unmapped_solo_fader_cc(cc)?;
         match self.mappings.get(&fader_cc) {
             Some(Mapping::VirtualSink { target, .. }) => Some(target.as_str()),
             _ => None,
         }
     }
 
+    fn unmapped_solo_fader_cc(&self, cc: u8) -> Option<u8> {
+        if !(SOLO_CC_BASE..=SOLO_CC_END).contains(&cc) || self.mappings.contains_key(&cc) {
+            return None;
+        }
+        Some(cc - SOLO_CC_BASE)
+    }
+
     /// Map a nanoKONTROL2 Solo (S) button (CC 32..=39) to either a `VirtualSink` or a `MonitorVolume`
     /// bus on the corresponding channel fader (CC 0..=7), unless the S button has an explicit mapping.
     #[must_use]
     pub fn solo_target_for_cc(&self, cc: u8) -> Option<SoloTarget> {
-        if !(32..=39).contains(&cc) || self.mappings.contains_key(&cc) {
-            return None;
-        }
-        let fader_cc = cc - 32;
+        let fader_cc = self.unmapped_solo_fader_cc(cc)?;
         match self.mappings.get(&fader_cc) {
-            Some(Mapping::VirtualSink { target, .. }) => Some(SoloTarget::VirtualSink(target.clone())),
-            Some(Mapping::MonitorVolume { target, .. }) => Some(SoloTarget::MonitorBus(target.clone())),
+            Some(Mapping::VirtualSink { target, .. }) => {
+                Some(SoloTarget::VirtualSink(target.clone()))
+            }
+            Some(Mapping::MonitorVolume { target, .. }) => {
+                Some(SoloTarget::MonitorBus(target.clone()))
+            }
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn sink_label(&self, target_sink: &str) -> Option<String> {
+        self.mappings.values().find_map(|m| match m {
+            Mapping::Sink { target, label } if target == target_sink => label.clone(),
+            _ => None,
+        })
     }
 
     #[must_use]
@@ -338,7 +377,7 @@ impl Config {
         let mut updated = false;
         for mapping in self.mappings.values_mut() {
             if let Mapping::MonitorSource { monitor_sink, .. } = mapping {
-                *monitor_sink = sink.clone();
+                monitor_sink.clone_from(&sink);
                 updated = true;
             }
         }
@@ -507,7 +546,140 @@ mod tests {
         assert_eq!(MediaAction::from_target("previous"), MediaAction::Previous);
         assert_eq!(MediaAction::from_target("next"), MediaAction::Next);
         assert_eq!(MediaAction::from_target("defaultsink"), MediaAction::DefaultSink);
+        assert_eq!(MediaAction::from_target("defaultsink_next"), MediaAction::DefaultSink);
+        assert_eq!(MediaAction::from_target("defaultsink_prev"), MediaAction::DefaultSinkPrev);
+        assert_eq!(
+            MediaAction::from_target("reset_virtual_sinks"),
+            MediaAction::ResetVirtualSinks
+        );
+        assert_eq!(MediaAction::from_target("toggle_upmix"), MediaAction::ToggleUpmix);
+        assert_eq!(MediaAction::from_target("upmix"), MediaAction::ToggleUpmix);
         assert_eq!(MediaAction::from_target("bogus"), MediaAction::Unknown);
+    }
+
+    #[test]
+    fn test_channel_layout_and_slider_command_defaults() {
+        assert!(ChannelLayout::Stereo.is_stereo());
+        assert!(!ChannelLayout::Surround51.is_stereo());
+        assert_eq!(ChannelLayout::Stereo.channel_map(), "front-left,front-right");
+        assert!(ChannelLayout::Surround51.channel_map().contains("lfe"));
+
+        let json = r#"{
+            "mappings": {
+                "20": { "type": "SliderCommand", "target": "ddcutil setvcp 10 {value}" },
+                "21": {
+                    "type": "SliderCommand",
+                    "target": "hyprsunset -t {value}",
+                    "min": 2700,
+                    "max": 6500,
+                    "debounce_ms": 150,
+                    "label": "Farbtemp",
+                    "unit": "K",
+                    "show_osd": false
+                }
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).expect("SliderCommand should deserialize");
+        assert_eq!(
+            cfg.mappings.get(&20),
+            Some(&Mapping::SliderCommand {
+                target: "ddcutil setvcp 10 {value}".to_string(),
+                min: 0,
+                max: 100,
+                debounce_ms: 80,
+                label: None,
+                unit: None,
+                show_osd: true,
+            })
+        );
+        assert_eq!(
+            cfg.mappings.get(&21),
+            Some(&Mapping::SliderCommand {
+                target: "hyprsunset -t {value}".to_string(),
+                min: 2700,
+                max: 6500,
+                debounce_ms: 150,
+                label: Some("Farbtemp".to_string()),
+                unit: Some("K".to_string()),
+                show_osd: false,
+            })
+        );
+    }
+
+    #[test]
+    fn test_config_routing_and_lookup_helpers() {
+        let mut cfg = Config {
+            enable_blinking: true,
+            static_leds: vec![41],
+            virtual_sinks: vec![
+                VirtualSinkConfig {
+                    name: "mk_a".to_string(),
+                    label: "A".to_string(),
+                    channels: ChannelLayout::Stereo,
+                    outputs: Vec::new(),
+                    apps: Vec::new(),
+                },
+                VirtualSinkConfig {
+                    name: "mk_b".to_string(),
+                    label: "B".to_string(),
+                    channels: ChannelLayout::Surround51,
+                    outputs: vec!["sink_2".to_string()],
+                    apps: Vec::new(),
+                },
+            ],
+            mappings: HashMap::from([
+                (
+                    18,
+                    Mapping::Sink {
+                        target: "sink_2".to_string(),
+                        label: Some("5.1 Anlage".to_string()),
+                    },
+                ),
+                (
+                    16,
+                    Mapping::Sink {
+                        target: "sink_1".to_string(),
+                        label: Some("Kopfhörer".to_string()),
+                    },
+                ),
+                (
+                    1,
+                    Mapping::MonitorVolume {
+                        target: DEFAULT_MONITOR_BUS_SINK.to_string(),
+                        label: Some("  Mic Mon ".to_string()),
+                        blink_led: None,
+                    },
+                ),
+            ]),
+        };
+
+        assert_eq!(
+            cfg.configured_hardware_sinks_ordered(),
+            vec!["sink_1".to_string(), "sink_2".to_string()]
+        );
+        assert_eq!(cfg.sink_label("sink_2").as_deref(), Some("5.1 Anlage"));
+        assert_eq!(cfg.sink_label("missing"), None);
+        assert_eq!(cfg.monitor_volume_label(DEFAULT_MONITOR_BUS_SINK), "Mic Mon");
+        assert_eq!(cfg.monitor_volume_label("other"), "Monitor");
+
+        assert_eq!(
+            cfg.toggle_virtual_sink_output("mk_a", "sink_1"),
+            Some(vec!["sink_1".to_string()])
+        );
+        assert_eq!(
+            cfg.toggle_virtual_sink_output("mk_a", "sink_2"),
+            Some(vec!["sink_1".to_string(), "sink_2".to_string()])
+        );
+        assert_eq!(
+            cfg.toggle_virtual_sink_output("mk_a", "sink_1"),
+            Some(vec!["sink_2".to_string()])
+        );
+        assert_eq!(cfg.toggle_virtual_sink_output("missing", "sink_1"), None);
+
+        assert!(cfg.reset_all_virtual_sink_outputs());
+        assert!(!cfg.reset_all_virtual_sink_outputs());
+        assert!(cfg.virtual_sink_outputs("mk_a").is_empty());
+        assert!(cfg.virtual_sink_outputs("mk_b").is_empty());
     }
 
     #[test]
